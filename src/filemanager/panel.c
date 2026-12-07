@@ -3805,6 +3805,8 @@ static double preview_video_duration = 0.0;
 static double preview_video_current_ts = 0.0;
 static double preview_video_speed = 1.0;
 static double preview_video_frame_duration = 1.0 / 3.0;
+static double preview_video_bitrate = 0.0;
+static double preview_audio_bitrate = 0.0;
 static int preview_hint_frames = 0;  /* frames left to show the hotkey hint */
 
 /* Measured rate of frames actually drawn in the preview pane. */
@@ -5159,34 +5161,61 @@ preview_generate (const char *path, int width, int height)
 
         if (have_ffprobe && g_strcmp0 (preview_video_duration_path, path) != 0)
         {
-            char *dur_str;
+            char *metadata;
+            char **lines;
+            int i;
+            const char *section = NULL;
+
             g_snprintf (cmd, sizeof (cmd),
-                        "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 %s 2>/dev/null",
+                        "ffprobe -v error -show_entries format=duration:stream=codec_type,avg_frame_rate,bit_rate "
+                        "-of default=noprint_wrappers=1 %s 2>/dev/null",
                         quoted);
-            dur_str = preview_run_command (cmd);
-            preview_video_duration = (dur_str != NULL) ? g_strtod (dur_str, NULL) : 0.0;
-            g_free (dur_str);
+            metadata = preview_run_command (cmd);
+
+            preview_video_duration = 0.0;
+            preview_video_frame_duration = 1.0 / PREVIEW_VIDEO_FPS;
+            preview_video_bitrate = 0.0;
+            preview_audio_bitrate = 0.0;
+
+            if (metadata != NULL)
+            {
+                lines = g_strsplit (metadata, "\n", -1);
+                for (i = 0; lines[i] != NULL; i++)
+                {
+                    if (g_str_has_prefix (lines[i], "codec_type="))
+                        section = lines[i] + strlen ("codec_type=");
+                    else if (g_str_has_prefix (lines[i], "duration="))
+                        preview_video_duration =
+                            g_ascii_strtod (lines[i] + strlen ("duration="), NULL);
+                    else if (section != NULL && strcmp (section, "video") == 0
+                             && g_str_has_prefix (lines[i], "avg_frame_rate="))
+                    {
+                        int num = 0;
+                        int den = 0;
+
+                        if (sscanf (lines[i] + strlen ("avg_frame_rate="), "%d/%d", &num, &den) == 2
+                            && num > 0 && den > 0)
+                            preview_video_frame_duration = (double) den / (double) num;
+                    }
+                    else if (section != NULL && g_str_has_prefix (lines[i], "bit_rate="))
+                    {
+                        double bps = g_ascii_strtod (lines[i] + strlen ("bit_rate="), NULL);
+
+                        if (bps > 0.0)
+                        {
+                            if (strcmp (section, "video") == 0)
+                                preview_video_bitrate = bps;
+                            else if (strcmp (section, "audio") == 0)
+                                preview_audio_bitrate = bps;
+                        }
+                    }
+                }
+                g_strfreev (lines);
+                g_free (metadata);
+            }
+
             g_free (preview_video_duration_path);
             preview_video_duration_path = g_strdup (path);
-
-            /* source frame duration, used by the frame-step hotkeys */
-            preview_video_frame_duration = 1.0 / PREVIEW_VIDEO_FPS;
-            g_snprintf (cmd, sizeof (cmd),
-                        "ffprobe -v error -select_streams v:0 -show_entries stream=avg_frame_rate -of default=noprint_wrappers=1:nokey=1 %s 2>/dev/null",
-                        quoted);
-            {
-                char *fps_str = preview_run_command (cmd);
-
-                if (fps_str != NULL)
-                {
-                    int num = 0;
-                    int den = 0;
-
-                    if (sscanf (fps_str, "%d/%d", &num, &den) == 2 && num > 0 && den > 0)
-                        preview_video_frame_duration = (double) den / (double) num;
-                    g_free (fps_str);
-                }
-            }
         }
 
         if (terminal_supports_sixel () && have_ffprobe && have_ffmpeg && have_convert)
@@ -5703,6 +5732,18 @@ preview_restore_panel (void)
     }
 }
 
+/* Compact bitrate string, e.g. 1.5Mb/s or 256kb/s. */
+static void
+preview_format_bitrate (double bps, char *buf, size_t size)
+{
+    if (bps >= 1000000.0)
+        g_snprintf (buf, size, "%.1fMb/s", bps / 1000000.0);
+    else if (bps >= 1000.0)
+        g_snprintf (buf, size, "%.0fkb/s", bps / 1000.0);
+    else
+        g_snprintf (buf, size, "%.0fb/s", bps);
+}
+
 /* Build the info line shown above the progress bar: timestamp, source frame
  * number and playback state. */
 static void
@@ -5711,6 +5752,7 @@ preview_video_info_line (double duration, double ts, char *info, size_t info_siz
     char timebuf[64];
     char framebuf[32];
     char statebuf[32];
+    char ratebuf[80] = "";
     int total_sec = (int) duration;
     int cur_sec = (int) ts;
     int total_cs = (int) ((duration - (double) total_sec) * 100.0);
@@ -5745,7 +5787,24 @@ preview_video_info_line (double duration, double ts, char *info, size_t info_siz
         g_strlcat (statebuf, speedbuf, sizeof (statebuf));
     }
 
-    g_snprintf (info, info_size, "%s %s %s", timebuf, framebuf, statebuf);
+    if (preview_video_bitrate > 0.0)
+    {
+        char bbuf[32];
+
+        preview_format_bitrate (preview_video_bitrate, bbuf, sizeof (bbuf));
+        g_strlcat (ratebuf, " v", sizeof (ratebuf));
+        g_strlcat (ratebuf, bbuf, sizeof (ratebuf));
+    }
+    if (preview_audio_bitrate > 0.0)
+    {
+        char bbuf[32];
+
+        preview_format_bitrate (preview_audio_bitrate, bbuf, sizeof (bbuf));
+        g_strlcat (ratebuf, " a", sizeof (ratebuf));
+        g_strlcat (ratebuf, bbuf, sizeof (ratebuf));
+    }
+
+    g_snprintf (info, info_size, "%s %s %s%s", timebuf, framebuf, statebuf, ratebuf);
 }
 
 static void
