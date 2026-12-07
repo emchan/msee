@@ -201,6 +201,7 @@ void panel_deinit (void);
 
 void preview_render (void);
 void panel_detect_sixel_support (void);
+void panel_detect_cell_size (void);
 gboolean panel_sixel_is_supported (void);
 void panel_show_sixel_notice_if_needed (void);
 gboolean preview_is_animating (void);

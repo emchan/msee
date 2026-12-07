@@ -45,6 +45,9 @@ The resulting binary is installed as `msee` (typically `/usr/local/bin/msee`), a
 - `ffmpeg` / `ffprobe` (animated video preview streaming and duration lookup)
 - `pdftotext` (PDF previews, optional)
 
+The terminal cell size is detected via `CSI 16t` (falling back to `CSI 14t`); if previews
+don't fill the pane, override it with `MSEE_CELL_SIZE=W,H` (pixels per cell).
+
 ## Performance notes
 
 - Video previews use a single persistent `ffmpeg` process per movie instead of launching

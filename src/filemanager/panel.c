@@ -4196,11 +4196,194 @@ terminal_supports_sixel (void)
     return sixel_supported_cache > 0;
 }
 
-/* Pixel size of one terminal cell. Falls back to an 8x16 cell when the
- * terminal does not report its pixel dimensions (common with PTYs). */
+/* Cell size in pixels as reported by the terminal (CSI 16t / CSI 14t). */
+static int terminal_cell_w = 0;
+static int terminal_cell_h = 0;
+
+/* Parse an XTWINOPS reply of the form ESC [ <code> ; <height> ; <width> t. */
+static gboolean
+preview_parse_winops_reply (const char *buf, int code, int *px_w, int *px_h)
+{
+    const char *p;
+
+    for (p = buf; *p != '\0'; p++)
+    {
+        char *endp = NULL;
+        long reply_code;
+        long h;
+        long w;
+
+        if (p[0] != '\033' || p[1] != '[')
+            continue;
+
+        reply_code = strtol (p + 2, &endp, 10);
+        if (endp == NULL || *endp != ';')
+            continue;
+        h = strtol (endp + 1, &endp, 10);
+        if (endp == NULL || *endp != ';')
+            continue;
+        w = strtol (endp + 1, &endp, 10);
+        if (endp == NULL || *endp != 't')
+            continue;
+
+        if (reply_code == code && h > 0 && w > 0)
+        {
+            *px_h = (int) h;
+            *px_w = (int) w;
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+/* Send one XTWINOPS query and wait briefly for the matching reply. */
+static gboolean
+preview_query_winops (int tty_fd, const char *request, int code, int *px_w, int *px_h)
+{
+    char buf[256];
+    size_t len = 0;
+    int timeout_ms = 150;
+    gboolean found = FALSE;
+
+    if (write (tty_fd, request, strlen (request)) < 0)
+        return FALSE;
+
+    while (len < sizeof (buf) - 1 && timeout_ms > 0 && !found)
+    {
+        struct pollfd pfd;
+        int pr;
+
+        pfd.fd = tty_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        pr = poll (&pfd, 1, 50);
+        if (pr < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pr == 0)
+        {
+            timeout_ms -= 50;
+            continue;
+        }
+
+        if ((pfd.revents & POLLIN) != 0)
+        {
+            ssize_t n = read (tty_fd, buf + len, sizeof (buf) - 1 - len);
+
+            if (n > 0)
+            {
+                len += (size_t) n;
+                buf[len] = '\0';
+                found = preview_parse_winops_reply (buf, code, px_w, px_h);
+            }
+            else if (n == 0)
+                break;
+            else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                break;
+        }
+        else if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+            break;
+
+        timeout_ms -= 50;
+    }
+
+    return found;
+}
+
+/* Ask the terminal for its cell size in pixels. CSI 16t reports it directly;
+ * CSI 14t reports the text area size and is used as a fallback. The result is
+ * cached because it only depends on the font, not on the window size. */
+void
+panel_detect_cell_size (void)
+{
+    int tty_fd;
+
+    if (terminal_cell_w > 0 && terminal_cell_h > 0)
+        return;
+
+    tty_fd = open ("/dev/tty", O_RDWR | O_NOCTTY);
+    if (tty_fd < 0)
+        return;
+
+    {
+        struct termios oldt;
+        struct termios raw;
+        gboolean have_tattr = (tcgetattr (tty_fd, &oldt) == 0);
+        int px_w = 0;
+        int px_h = 0;
+
+        if (have_tattr)
+        {
+            raw = oldt;
+            raw.c_lflag &= (tcflag_t) ~(ICANON | ECHO);
+            raw.c_cc[VMIN] = 0;
+            raw.c_cc[VTIME] = 0;
+            (void) tcsetattr (tty_fd, TCSANOW, &raw);
+        }
+
+        if (preview_query_winops (tty_fd, "\033[16t", 6, &px_w, &px_h))
+        {
+            if (px_w >= 4 && px_w <= 64 && px_h >= 8 && px_h <= 64)
+            {
+                terminal_cell_w = px_w;
+                terminal_cell_h = px_h;
+            }
+        }
+        else if (preview_query_winops (tty_fd, "\033[14t", 4, &px_w, &px_h))
+        {
+            struct winsize ws;
+
+            if (ioctl (tty_fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0)
+            {
+                int cw = px_w / ws.ws_col;
+                int ch = px_h / ws.ws_row;
+
+                if (cw >= 4 && cw <= 64 && ch >= 8 && ch <= 64)
+                {
+                    terminal_cell_w = cw;
+                    terminal_cell_h = ch;
+                }
+            }
+        }
+
+        if (have_tattr)
+            (void) tcsetattr (tty_fd, TCSANOW, &oldt);
+    }
+
+    close (tty_fd);
+}
+
+/* Pixel size of one terminal cell. Prefers the size reported by the terminal
+ * over TIOCGWINSZ (which often reports zero or stale pixel dimensions), and
+ * falls back to an 8x16 cell when nothing is known. */
 static void
 preview_cell_pixels (int *cell_w, int *cell_h)
 {
+    const char *override;
+    int ow = 0;
+    int oh = 0;
+
+    /* Explicit override for terminals that report wrong dimensions. */
+    override = getenv ("MSEE_CELL_SIZE");
+    if (override != NULL && sscanf (override, "%d,%d", &ow, &oh) == 2 && ow > 0 && oh > 0)
+    {
+        *cell_w = ow;
+        *cell_h = oh;
+        return;
+    }
+
+    if (terminal_cell_w > 0 && terminal_cell_h > 0)
+    {
+        *cell_w = terminal_cell_w;
+        *cell_h = terminal_cell_h;
+        return;
+    }
+
     *cell_w = 8;
     *cell_h = 16;
 

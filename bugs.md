@@ -71,3 +71,42 @@ previewed fine on the native host.
 ffmpeg: key response latency dropped from 6.7s to <0.1s while the animation kept
 rendering frames. Normal MP4 animation still runs in a pty with a sixel-capable DA1
 response.
+
+## Preview did not fill the pane (fixed)
+
+**Status:** fixed
+
+**Area:** filemanager preview (sixel raster sizing / terminal cell metrics)
+
+**Symptoms:** The sixel image and video preview were rendered smaller than the preview
+pane, leaving an empty margin around the graphic - the preview appeared not to fill the
+viewport.
+
+**Root causes found:**
+
+1. `preview_cell_pixels()` derived the cell pixel size from `TIOCGWINSZ`
+   (`ws_xpixel / ws_col`, `ws_ypixel / ws_row`), but many terminals report zero pixel
+   dimensions, and some report stale/constant values (e.g. 640x480) even after a resize.
+2. When no pixel dimensions were reported, it fell back to an 8x16 cell. That is smaller
+   than the cell of typical modern terminals (e.g. 10x20), so the sixel helper was told to
+   render the image smaller than the pane's real pixel area.
+3. The pane geometry was correct; only the assumed cell metric (used to convert the pane
+   size in cells to the pixel size passed to `convert`/`ffmpeg`) disagreed with the
+   terminal.
+
+**Fix:**
+
+- The terminal is queried for its real metrics before S-Lang takes over: `CSI 16t`
+  (character cell size in pixels), falling back to `CSI 14t` (text area size) divided by
+  rows/cols. The result is cached at startup because it only depends on the font, not on
+  the window size.
+- `preview_cell_pixels()` now prefers the queried cell size over `TIOCGWINSZ`, which is
+  only a fallback.
+- Added a `MSEE_CELL_SIZE=W,H` override for terminals that report wrong dimensions (the
+  equivalent of `--cell-size` in emchan/vnt and emchan/tchrome, which document the same
+  class of viewport-fill bug).
+
+**Verification:** pty harness emulating a sixel terminal and intercepting the preview
+helper: `CSI 16t` and `CSI 14t` replies of 10x20 both produce
+`convert ... -resize 560x180` for a 56x9-cell pane (previously 448x144 from the 8x16
+fallback); `MSEE_CELL_SIZE=12,24` produces 672x216.

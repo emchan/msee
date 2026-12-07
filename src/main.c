@@ -356,6 +356,11 @@ main (int argc, char *argv[])
      * Sends a DA1 query and caches the result so it runs only once. */
     panel_detect_sixel_support ();
 
+    /* Learn the real cell size in pixels, otherwise sixel previews don't fill
+     * their pane (TIOCGWINSZ often reports zero or stale pixel dimensions). */
+    if (panel_sixel_is_supported ())
+        panel_detect_cell_size ();
+
     // Must be done before init_subshell, to set up the terminal size:
     // FIXME: Should be removed and LINES and COLS computed on subshell
     tty_init (!mc_args__nomouse, mc_global.tty.xterm_flag);
