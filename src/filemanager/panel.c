@@ -4594,6 +4594,15 @@ preview_render (void)
     if (!widget_get_state (w, WST_VISIBLE))
         return;
 
+    // Hide preview when the right pane is selected; restore when back on the left pane.
+    if (widget_get_state (w, WST_FOCUSED))
+    {
+        preview_video_stream_stop ();
+        preview_animating = FALSE;
+        preview_restore_panel ();
+        return;
+    }
+
     fe = panel_current_entry (source_panel);
     if (fe == NULL)
     {
@@ -4840,6 +4849,14 @@ panel_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *dat
         state_mark = -1;
         current_panel = panel;
 
+        if (panel == right_panel)
+        {
+            // Hide preview while the right pane is active.
+            preview_video_stream_stop ();
+            preview_animating = FALSE;
+            preview_restore_panel ();
+        }
+
         if (mc_chdir (panel->cwd_vpath) != 0)
         {
             char *cwd;
@@ -4861,6 +4878,10 @@ panel_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *dat
         midnight_set_buttonbar (bb);
         // Force buttonbar redraw. Required if other panel is not in the list mode.
         widget_draw (WIDGET (bb));
+
+        if (panel != right_panel)
+            mc_refresh ();
+
         return MSG_HANDLED;
 
     case MSG_UNFOCUS:
