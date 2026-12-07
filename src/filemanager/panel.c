@@ -5814,6 +5814,17 @@ preview_pending_clear (void)
     preview_pending_time = 0;
 }
 
+static void
+preview_cached_clear (void)
+{
+    MC_PTR_FREE (preview_cached_path);
+    MC_PTR_FREE (preview_cached_data);
+    preview_cached_kind = 0;
+    preview_cached_lines = 0;
+    preview_cached_width = 0;
+    preview_cached_height = 0;
+}
+
 void
 preview_render (void)
 {
@@ -5873,6 +5884,9 @@ preview_render (void)
     if (!preview_is_supported (fe->fname->str))
     {
         preview_pending_clear ();
+        /* Drop the cached preview: returning to the previous file should
+         * start over (and video playback restart from the beginning). */
+        preview_cached_clear ();
         preview_video_stream_stop ();
         preview_animating = FALSE;
         preview_restore_panel ();
@@ -5925,6 +5939,16 @@ preview_render (void)
 
     vpath = vfs_path_append_new (source_panel->cwd_vpath, fe->fname->str, (char *) NULL);
     path = vfs_path_to_str_flags (vpath, 0, VPF_NONE);
+
+    if (preview_cached_path != NULL && strcmp (preview_cached_path, path) != 0)
+    {
+        /* Moved to another file: drop the old preview so that returning to it
+         * regenerates it (video playback restarts from the beginning). */
+        delete_hook (&idle_hook, preview_video_hook);
+        preview_video_stream_stop ();
+        preview_animating = FALSE;
+        preview_cached_clear ();
+    }
 
     {
         gboolean new_selection = (preview_cached_path == NULL || strcmp (preview_cached_path, path) != 0
