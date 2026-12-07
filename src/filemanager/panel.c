@@ -3792,8 +3792,13 @@ static gint64 preview_last_frame_time = 0;
 static double preview_video_duration = 0.0;
 static double preview_video_current_ts = 0.0;
 
+/* Measured rate of frames actually drawn in the preview pane. */
+static guint preview_fps_frames = 0;
+static gint64 preview_fps_window_start = 0;
+static double preview_fps_value = 0.0;
+
 #define PREVIEW_VIDEO_FPS 3.0
-#define PREVIEW_VIDEO_SPEED 5.0
+#define PREVIEW_VIDEO_SPEED 1.0
 #define PREVIEW_VIDEO_BAR_MIN 12
 /* Give up on a stream that stops producing data for this long. */
 #define PREVIEW_VIDEO_STALL_US (5 * G_USEC_PER_SEC)
@@ -4820,6 +4825,10 @@ preview_video_stream_start (const char *path, int px_w, int px_h, double start_t
     preview_video_frame_fill = 0;
     preview_video_last_data_time = g_get_monotonic_time ();
 
+    preview_fps_frames = 0;
+    preview_fps_window_start = 0;
+    preview_fps_value = 0.0;
+
     if (g_file_test ("/dev/shm", G_FILE_TEST_IS_DIR) && access ("/dev/shm", W_OK) == 0)
         tmpl = g_strdup_printf ("/dev/shm/msee-frame-XXXXXX");
     else
@@ -5233,6 +5242,21 @@ preview_video_hook (void *data)
 
                 preview_last_frame_time = now;
                 mc_refresh ();
+
+                /* measure the rate of frames actually drawn */
+                if (preview_fps_window_start == 0)
+                    preview_fps_window_start = now;
+                else
+                {
+                    preview_fps_frames++;
+                    if (now - preview_fps_window_start >= G_USEC_PER_SEC)
+                    {
+                        preview_fps_value = (double) preview_fps_frames
+                            * (double) G_USEC_PER_SEC / (double) (now - preview_fps_window_start);
+                        preview_fps_frames = 0;
+                        preview_fps_window_start = now;
+                    }
+                }
             }
         }
 
@@ -5267,6 +5291,20 @@ gboolean
 preview_delay_pending (void)
 {
     return preview_pending_path != NULL;
+}
+
+/* fd to watch for preview video data, or -1. Not exposed while a whole frame
+ * is buffered: it is just waiting for its display slot and watching the pipe
+ * would busy-loop the event loop. */
+int
+preview_video_input_fd (void)
+{
+    if (!preview_animating || preview_video_read_fd < 0)
+        return -1;
+    if (preview_video_stream_frame_bytes > 0
+        && preview_video_frame_fill >= (size_t) preview_video_stream_frame_bytes)
+        return -1;
+    return preview_video_read_fd;
 }
 
 void
@@ -5319,12 +5357,14 @@ preview_video_caption (const char *fname, int width, double duration, double ts,
     char time_full[64];
     char time_short[64];
     char pctbuf[32];
+    char fpsbuf[32];
     char bar[512];
     const char *time_str;
     int fname_len = (int) strlen (fname);
     int fname_used;
     int time_len;
     int pct_len;
+    int fps_len;
     int overhead;
     int total_sec = (int) duration;
     int cur_sec = (int) ts;
@@ -5337,26 +5377,28 @@ preview_video_caption (const char *fname, int width, double duration, double ts,
                 cur_sec / 60, cur_sec % 60, total_sec / 60, total_sec % 60);
     g_snprintf (time_short, sizeof (time_short), "%02d:%02d", cur_sec / 60, cur_sec % 60);
     g_snprintf (pctbuf, sizeof (pctbuf), "%d%%", pct);
+    g_snprintf (fpsbuf, sizeof (fpsbuf), "%.1ffps", preview_fps_value);
     pct_len = (int) strlen (pctbuf);
+    fps_len = (int) strlen (fpsbuf);
 
     // prefer the fullest caption that still leaves a reasonably long bar
     time_str = time_full;
     time_len = (int) strlen (time_str);
-    overhead = time_len + pct_len + 5;
+    overhead = time_len + pct_len + fps_len + 6;
     *bar_width = width - overhead - fname_len;
 
     if (*bar_width < PREVIEW_VIDEO_BAR_MIN)
     {
         time_str = time_short;
         time_len = (int) strlen (time_str);
-        overhead = time_len + pct_len + 5;
+        overhead = time_len + pct_len + fps_len + 6;
         *bar_width = width - overhead - fname_len;
     }
 
     if (*bar_width < PREVIEW_VIDEO_BAR_MIN)
     {
         include_pct = 0;
-        overhead = time_len + 4;
+        overhead = time_len + fps_len + 5;
         *bar_width = width - overhead - fname_len;
     }
 
@@ -5385,11 +5427,11 @@ preview_video_caption (const char *fname, int width, double duration, double ts,
     bar[*bar_width] = '\0';
 
     if (include_pct)
-        g_snprintf (caption, caption_size, "%.*s %s [%s] %s",
-                    fname_used, fname, time_str, bar, pctbuf);
+        g_snprintf (caption, caption_size, "%.*s %s [%s] %s %s",
+                    fname_used, fname, time_str, bar, pctbuf, fpsbuf);
     else
-        g_snprintf (caption, caption_size, "%.*s %s [%s]",
-                    fname_used, fname, time_str, bar);
+        g_snprintf (caption, caption_size, "%.*s %s [%s] %s",
+                    fname_used, fname, time_str, bar, fpsbuf);
     *bar_offset = fname_used + time_len + 3;
 }
 

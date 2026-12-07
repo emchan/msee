@@ -15,7 +15,8 @@ panel using **sixel** graphics, so they work in sixel-capable terminals such as
 - **Image previews** for common formats (PNG, JPEG, GIF, BMP, WebP, TIFF, XPM, PPM/PGM/PBM,
   HEIC/HEIF, AVIF) rendered as sixel by ImageMagick.
 - **Video previews** for MP4/MOV/MKV/AVI/WebM/M4V: a looping animated preview streamed from
-  a single `ffmpeg` process at 3 fps, sped up 5×, with duration cached via `ffprobe`.
+  a single `ffmpeg` process at 3 fps, with duration cached via `ffprobe` and an FPS meter in
+  the caption.
 - **Document/text previews** for PDF (via `pdftotext`) and other text-like files (via `head`).
 - **Automatic resize/recalculation** of the preview when the terminal window is resized.
 - **Aspect-ratio-preserving fit**: images are scaled to fit the pane without distortion and

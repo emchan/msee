@@ -206,6 +206,7 @@ gboolean panel_sixel_is_supported (void);
 void panel_show_sixel_notice_if_needed (void);
 gboolean preview_is_animating (void);
 gboolean preview_delay_pending (void);
+int preview_video_input_fd (void);
 extern gboolean preview_enabled;
 void preview_toggle (void);
 

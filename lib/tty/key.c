@@ -1914,11 +1914,17 @@ tty_get_event (struct Gpm_Event *event, gboolean redo_event, gboolean block)
     while (pending_keys == NULL)
     {
         int nfd;
+        int preview_fd = preview_video_input_fd ();
         fd_set select_set;
 
         FD_ZERO (&select_set);
         FD_SET (input_fd, &select_set);
         nfd = MAX (add_selects (&select_set), MAX (0, input_fd)) + 1;
+        if (preview_fd >= 0)
+        {
+            FD_SET (preview_fd, &select_set);
+            nfd = MAX (nfd, preview_fd + 1);
+        }
 
 #ifdef HAVE_LIBGPM
         if (mouse_enabled && (use_mouse_p == MOUSE_GPM))
@@ -2025,6 +2031,11 @@ tty_get_event (struct Gpm_Event *event, gboolean redo_event, gboolean block)
 
         if (FD_ISSET (input_fd, &select_set))
             break;
+
+        /* Preview data is ready: return to the main loop so the idle hook can
+         * drain it without waiting for the animation timeout. */
+        if (preview_fd >= 0 && FD_ISSET (preview_fd, &select_set))
+            return EV_NONE;
 
 #ifdef HAVE_LIBGPM
         if (mouse_enabled && use_mouse_p == MOUSE_GPM)
