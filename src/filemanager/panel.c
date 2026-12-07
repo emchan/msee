@@ -5625,22 +5625,31 @@ preview_render (void)
     // hide the cursor while redrawing to reduce flicker
     SLtt_set_cursor_visibility (0);
 
-    // clear region
-    for (i = 0; i < height; i++)
+    /* A sixel image is opaque and covers the whole content area, so clearing
+     * first would only flash the old image away. Clear only for text. */
+    if (preview_cached_kind != 1 || preview_cached_data == NULL)
     {
-        SLtt_goto_rc (y + i, x);
+        // clear region
+        for (i = 0; i < height; i++)
         {
-            char spaces[256];
-            int j;
-            for (j = 0; j < width && j < (int) sizeof (spaces) - 1; j++)
-                spaces[j] = ' ';
-            spaces[j] = '\0';
-            SLtt_write_string (spaces);
+            SLtt_goto_rc (y + i, x);
+            {
+                char spaces[256];
+                int j;
+                for (j = 0; j < width && j < (int) sizeof (spaces) - 1; j++)
+                    spaces[j] = ' ';
+                spaces[j] = '\0';
+                SLtt_write_string (spaces);
+            }
         }
     }
 
     if (preview_cached_kind == 1 && preview_cached_data != NULL)
     {
+        /* Synchronized output (DECSET 2026): terminals that support it present
+         * the frame atomically instead of painting the sixel while it is still
+         * being received. Unsupported terminals ignore the mode. */
+        SLtt_write_string ("\033[?2026h");
         SLtt_goto_rc (y, x);
         SLtt_write_string (preview_cached_data);
     }
@@ -5708,7 +5717,9 @@ preview_render (void)
     if (fe != NULL)
     {
         char caption[512];
-        int pos = 0;
+        char caprow[1024];
+        int cap_len;
+        int row_len;
 
         if (preview_is_video (fe->fname->str) && terminal_supports_sixel ())
         {
@@ -5721,15 +5732,21 @@ preview_render (void)
         else
             g_snprintf (caption, sizeof (caption), "%s", fe->fname->str);
 
-        SLtt_goto_rc (y + height, x);
-        for (i = 0; i < width && caption[i] != '\0'; i++)
+        cap_len = (int) strlen (caption);
+        for (i = 0; i < width && i < (int) sizeof (caprow) - 1; i++)
+            caprow[i] = (i < cap_len) ? caption[i] : '-';
+        caprow[i] = '\0';
+        row_len = i;
+
+        if (row_len > 0)
         {
-            char tmp[2] = { caption[i], '\0' };
-            SLtt_write_string (tmp);
+            SLtt_goto_rc (y + height, x);
+            SLtt_write_string (caprow);
         }
-        for (; i < width; i++)
-            SLtt_write_string ("-");
     }
+
+    if (preview_cached_kind == 1 && preview_cached_data != NULL)
+        SLtt_write_string ("\033[?2026l");
 
     preview_overlay_active = TRUE;
     SLtt_set_cursor_visibility (1);
