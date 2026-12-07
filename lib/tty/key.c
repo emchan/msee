@@ -1979,19 +1979,18 @@ tty_get_event (struct Gpm_Event *event, gboolean redo_event, gboolean block)
                 time_addr = &time_out;
             }
 
-            if (preview_is_animating ())
             {
-                time_out.tv_sec = 0;
-                time_out.tv_usec = 333333;
-                time_addr = &time_out;
-            }
-            else if (preview_delay_pending ())
-            {
-                /* a preview is waiting for the selection to settle: poll so it
-                 * can be generated once the debounce delay has elapsed */
-                time_out.tv_sec = 0;
-                time_out.tv_usec = 100 * MC_USEC_PER_MSEC;
-                time_addr = &time_out;
+                gint64 preview_timeout = preview_video_timeout_us ();
+
+                if (preview_timeout <= 0 && preview_delay_pending ())
+                    preview_timeout = 100 * MC_USEC_PER_MSEC;
+
+                if (preview_timeout > 0)
+                {
+                    time_out.tv_sec = (time_t) (preview_timeout / G_USEC_PER_SEC);
+                    time_out.tv_usec = (suseconds_t) (preview_timeout % G_USEC_PER_SEC);
+                    time_addr = &time_out;
+                }
             }
         }
 
@@ -2017,11 +2016,13 @@ tty_get_event (struct Gpm_Event *event, gboolean redo_event, gboolean block)
                 return EV_MOUSE;
             if (!block || tty_got_winch ())
                 return EV_NONE;
-            if (preview_is_animating () || preview_delay_pending ())
+            if (preview_delay_pending ())
             {
                 mc_refresh ();
                 return EV_NONE;
             }
+            if (preview_is_animating ())
+                return EV_NONE;
             vfs_timeout_handler ();
         }
         if (flag == -1 && errno == EINTR)

@@ -316,6 +316,9 @@ AC_CHECK_FUNCS([\
     realpath
 ])
 
+dnl dlopen() is used to load libsixel at runtime; on older libc it lives in libdl
+AC_SEARCH_LIBS([dlopen], [dl])
+
 dnl getpt is a GNU Extension (glibc 2.1.x)
 AC_CHECK_FUNCS(posix_openpt, , [AC_CHECK_FUNCS(getpt)])
 AC_CHECK_FUNCS(grantpt, , [AC_CHECK_LIB(pt, grantpt)])

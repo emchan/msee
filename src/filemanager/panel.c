@@ -45,6 +45,7 @@
 #include <termios.h>
 #include <unistd.h>
 #include <glib/gstdio.h>
+#include <dlfcn.h>
 
 #include "lib/global.h"
 
@@ -3777,6 +3778,11 @@ static int preview_cached_lines = 0;
 static int preview_cached_width = 0;
 static int preview_cached_height = 0;
 
+/* Bumped whenever the cached preview changes; the image is only written to
+ * the terminal again when it differs from what was last drawn. */
+static guint preview_generation = 0;
+static guint preview_drawn_generation = (guint) -1;
+
 /* Debounce preview generation while the selection is moving fast (e.g. holding
  * the down arrow): only regenerate once the selection has settled. */
 #define PREVIEW_SELECTION_DELAY_US (500 * 1000)
@@ -4537,8 +4543,9 @@ preview_terminate_sixel (GString *out)
     }
 }
 
-static char *
-preview_run_command (const char *cmd)
+/* Run a command and keep the raw output (it may be binary, e.g. RGB pixels). */
+static GString *
+preview_run_command_raw (const char *cmd)
 {
     FILE *fp;
     GString *out;
@@ -4560,6 +4567,17 @@ preview_run_command (const char *cmd)
     while ((n = fread (buf, 1, sizeof (buf), fp)) > 0)
         g_string_append_len (out, buf, n);
     pclose (fp);
+
+    return out;
+}
+
+static char *
+preview_run_command (const char *cmd)
+{
+    GString *out = preview_run_command_raw (cmd);
+
+    if (out == NULL)
+        return NULL;
 
     // strip leading/trailing newlines to avoid scrolling the terminal
     while (out->len > 0 && (out->str[0] == '\n' || out->str[0] == '\r'))
@@ -4607,6 +4625,137 @@ preview_run_argv (char **argv)
     preview_terminate_sixel (result);
     g_string_append (result, "\033[?25h");
     return g_string_free (result, FALSE);
+}
+
+/* Optional in-process sixel encoding through libsixel, loaded at runtime so
+ * msee still works (via ImageMagick) when it is not installed. */
+typedef int (*preview_sixel_write_fn) (const char *data, int size, void *priv);
+typedef int (*preview_sixel_output_new_fn) (void **output, preview_sixel_write_fn write_fn,
+                                           void *priv, void *allocator);
+typedef void (*preview_sixel_output_unref_fn) (void *output);
+typedef int (*preview_sixel_dither_new_fn) (void **dither, int ncolors, void *allocator);
+typedef int (*preview_sixel_dither_initialize_fn) (void *dither, const unsigned char *pixels,
+                                                   int width, int height, int pixelformat,
+                                                   int method_for_large_palette,
+                                                   int method_for_rep, int quality_mode);
+typedef void (*preview_sixel_dither_set_diffusion_fn) (void *dither, int diffusion);
+typedef void (*preview_sixel_dither_unref_fn) (void *dither);
+typedef int (*preview_sixel_encode_fn) (const unsigned char *pixels, int width, int height,
+                                       int depth, void *dither, void *output);
+
+static struct
+{
+    gboolean tried;
+    gboolean available;
+    preview_sixel_output_new_fn output_new;
+    preview_sixel_output_unref_fn output_unref;
+    preview_sixel_dither_new_fn dither_new;
+    preview_sixel_dither_initialize_fn dither_initialize;
+    preview_sixel_dither_set_diffusion_fn dither_set_diffusion;
+    preview_sixel_dither_unref_fn dither_unref;
+    preview_sixel_encode_fn encode;
+} preview_sixel_lib;
+
+static gboolean
+preview_sixel_lib_load (void)
+{
+    void *module;
+    void *sym;
+
+    if (preview_sixel_lib.tried)
+        return preview_sixel_lib.available;
+    preview_sixel_lib.tried = TRUE;
+
+    module = dlopen ("libsixel.so.1", RTLD_LAZY);
+    if (module == NULL)
+        module = dlopen ("libsixel.so", RTLD_LAZY);
+    if (module == NULL)
+        return FALSE;
+
+#define PREVIEW_LOAD_SIXEL(field, name, type)      \
+    do                                            \
+    {                                             \
+        sym = dlsym (module, name);                \
+        if (sym == NULL)                          \
+            goto fail;                            \
+        preview_sixel_lib.field = (type) sym;      \
+    } while (0)
+
+    PREVIEW_LOAD_SIXEL (output_new, "sixel_output_new", preview_sixel_output_new_fn);
+    PREVIEW_LOAD_SIXEL (output_unref, "sixel_output_unref", preview_sixel_output_unref_fn);
+    PREVIEW_LOAD_SIXEL (dither_new, "sixel_dither_new", preview_sixel_dither_new_fn);
+    PREVIEW_LOAD_SIXEL (dither_initialize, "sixel_dither_initialize",
+                        preview_sixel_dither_initialize_fn);
+    PREVIEW_LOAD_SIXEL (dither_set_diffusion, "sixel_dither_set_diffusion_type",
+                        preview_sixel_dither_set_diffusion_fn);
+    PREVIEW_LOAD_SIXEL (dither_unref, "sixel_dither_unref", preview_sixel_dither_unref_fn);
+    PREVIEW_LOAD_SIXEL (encode, "sixel_encode", preview_sixel_encode_fn);
+
+#undef PREVIEW_LOAD_SIXEL
+
+    preview_sixel_lib.available = TRUE;
+    return TRUE;
+
+  fail:
+    dlclose (module);
+    return FALSE;
+}
+
+static int
+preview_sixel_write_cb (const char *data, int size, void *priv)
+{
+    GString *out = (GString *) priv;
+
+    if (data != NULL && size > 0)
+        g_string_append_len (out, data, size);
+    return size;
+}
+
+/* Encode an RGB24 buffer as sixel with libsixel. Returns NULL when libsixel
+ * is unavailable or the encoding fails (callers then fall back to convert). */
+static char *
+preview_sixel_encode_rgb (const guchar *pixels, int width, int height)
+{
+    GString *out;
+    void *output = NULL;
+    void *dither = NULL;
+    gboolean ok = FALSE;
+
+    if (pixels == NULL || width <= 0 || height <= 0 || !preview_sixel_lib_load ())
+        return NULL;
+
+    out = g_string_new ("");
+    if (preview_sixel_lib.output_new (&output, preview_sixel_write_cb, out, NULL) != 0)
+    {
+        g_string_free (out, TRUE);
+        return NULL;
+    }
+
+    if (preview_sixel_lib.dither_new (&dither, 256, NULL) != 0)
+    {
+        preview_sixel_lib.output_unref (output);
+        g_string_free (out, TRUE);
+        return NULL;
+    }
+
+    /* RGB888, automatic palette/rep/quality settings, no dithering for speed */
+    if (preview_sixel_lib.dither_initialize (dither, pixels, width, height, 3, 0, 0, 0) == 0)
+    {
+        preview_sixel_lib.dither_set_diffusion (dither, 1);  // SIXEL_DIFFUSE_NONE
+        ok = (preview_sixel_lib.encode (pixels, width, height, 3, dither, output) == 0
+              && out->len > 0);
+    }
+
+    preview_sixel_lib.dither_unref (dither);
+    preview_sixel_lib.output_unref (output);
+
+    if (!ok)
+    {
+        g_string_free (out, TRUE);
+        return NULL;
+    }
+
+    return g_string_free (out, FALSE);
 }
 
 static gboolean
@@ -4872,6 +5021,7 @@ preview_generate (const char *path, int width, int height)
 
     MC_PTR_FREE (preview_cached_path);
     MC_PTR_FREE (preview_cached_data);
+    preview_generation++;
     preview_cached_path = g_strdup (path);
     preview_cached_kind = 0;
     preview_cached_lines = 0;
@@ -4919,12 +5069,33 @@ preview_generate (const char *path, int width, int height)
         quoted = g_shell_quote (path);
         if (terminal_supports_sixel () && have_convert)
         {
-            g_snprintf (cmd, sizeof (cmd),
-                        "convert %s -filter Lanczos -resize %dx%d -background black -gravity center -extent %dx%d sixel:- 2>/dev/null; "
-                        "printf '\\033[?25h'",
-                        quoted, px_w, px_h, px_w, px_h);
+            if (preview_sixel_lib_load ())
+            {
+                GString *rgb;
+
+                /* ImageMagick only decodes/fits the image; libsixel encodes. */
+                g_snprintf (cmd, sizeof (cmd),
+                            "convert %s -filter Lanczos -resize %dx%d -background black -gravity center -extent %dx%d -depth 8 rgb:- 2>/dev/null",
+                            quoted, px_w, px_h, px_w, px_h);
+                rgb = preview_run_command_raw (cmd);
+                if (rgb != NULL)
+                {
+                    if (rgb->len == (gsize) px_w * px_h * 3)
+                        preview_cached_data = preview_sixel_encode_rgb ((const guchar *) rgb->str,
+                                                                       px_w, px_h);
+                    g_string_free (rgb, TRUE);
+                }
+            }
+
+            if (preview_cached_data == NULL)
+            {
+                g_snprintf (cmd, sizeof (cmd),
+                            "convert %s -filter Lanczos -resize %dx%d -background black -gravity center -extent %dx%d sixel:- 2>/dev/null; "
+                            "printf '\\033[?25h'",
+                            quoted, px_w, px_h, px_w, px_h);
+                preview_cached_data = preview_run_command (cmd);
+            }
             g_free (quoted);
-            preview_cached_data = preview_run_command (cmd);
             if (preview_cached_data != NULL)
                 preview_cached_kind = 1;
         }
@@ -5200,62 +5371,69 @@ preview_video_hook (void *data)
         }
         else if (preview_video_frame_fill >= (size_t) preview_video_stream_frame_bytes)
         {
-            char size_arg[32];
-            char *file_arg;
-            char *argv[8];
-
             preview_video_frame_fill = 0;
 
-            if (!preview_video_frame_write (preview_video_frame_buf,
-                                           preview_video_stream_frame_bytes))
+            preview_video_current_ts = (double) preview_video_stream_frames * PREVIEW_VIDEO_SPEED
+                / PREVIEW_VIDEO_FPS;
+            while (preview_video_duration > 0.0
+                   && preview_video_current_ts >= preview_video_duration)
+                preview_video_current_ts -= preview_video_duration;
+            preview_video_stream_frames++;
+
+            MC_PTR_FREE (preview_cached_data);
+
+            /* Prefer libsixel (in-process); fall back to ImageMagick. */
+            preview_cached_data = preview_sixel_encode_rgb (preview_video_frame_buf,
+                                                           preview_video_stream_w,
+                                                           preview_video_stream_h);
+            if (preview_cached_data == NULL)
             {
-                stream_ended = TRUE;
+                if (preview_video_frame_write (preview_video_frame_buf,
+                                              preview_video_stream_frame_bytes))
+                {
+                    char size_arg[32];
+                    char *file_arg;
+                    char *argv[8];
+
+                    g_snprintf (size_arg, sizeof (size_arg), "%dx%d",
+                                preview_video_stream_w, preview_video_stream_h);
+                    if (preview_video_frame_path != NULL)
+                        file_arg = g_strdup_printf ("rgb:%s", preview_video_frame_path);
+                    else
+                        file_arg = g_strdup_printf ("rgb:/proc/self/fd/%d", preview_video_frame_fd);
+                    argv[0] = "convert";
+                    argv[1] = "-size";
+                    argv[2] = size_arg;
+                    argv[3] = "-depth";
+                    argv[4] = "8";
+                    argv[5] = file_arg;
+                    argv[6] = "sixel:-";
+                    argv[7] = NULL;
+
+                    preview_cached_data = preview_run_argv (argv);
+                    g_free (file_arg);
+                }
+                else
+                    stream_ended = TRUE;
             }
+
+            preview_cached_kind = 1;
+            preview_generation++;
+            preview_last_frame_time = now;
+            mc_refresh ();
+
+            /* measure the rate of frames actually drawn */
+            if (preview_fps_window_start == 0)
+                preview_fps_window_start = now;
             else
             {
-                preview_video_current_ts = (double) preview_video_stream_frames * PREVIEW_VIDEO_SPEED
-                    / PREVIEW_VIDEO_FPS;
-                while (preview_video_duration > 0.0
-                       && preview_video_current_ts >= preview_video_duration)
-                    preview_video_current_ts -= preview_video_duration;
-                preview_video_stream_frames++;
-
-                g_snprintf (size_arg, sizeof (size_arg), "%dx%d", preview_video_stream_w,
-                            preview_video_stream_h);
-                if (preview_video_frame_path != NULL)
-                    file_arg = g_strdup_printf ("rgb:%s", preview_video_frame_path);
-                else
-                    file_arg = g_strdup_printf ("rgb:/proc/self/fd/%d", preview_video_frame_fd);
-                argv[0] = "convert";
-                argv[1] = "-size";
-                argv[2] = size_arg;
-                argv[3] = "-depth";
-                argv[4] = "8";
-                argv[5] = file_arg;
-                argv[6] = "sixel:-";
-                argv[7] = NULL;
-
-                MC_PTR_FREE (preview_cached_data);
-                preview_cached_data = preview_run_argv (argv);
-                preview_cached_kind = 1;
-                g_free (file_arg);
-
-                preview_last_frame_time = now;
-                mc_refresh ();
-
-                /* measure the rate of frames actually drawn */
-                if (preview_fps_window_start == 0)
-                    preview_fps_window_start = now;
-                else
+                preview_fps_frames++;
+                if (now - preview_fps_window_start >= G_USEC_PER_SEC)
                 {
-                    preview_fps_frames++;
-                    if (now - preview_fps_window_start >= G_USEC_PER_SEC)
-                    {
-                        preview_fps_value = (double) preview_fps_frames
-                            * (double) G_USEC_PER_SEC / (double) (now - preview_fps_window_start);
-                        preview_fps_frames = 0;
-                        preview_fps_window_start = now;
-                    }
+                    preview_fps_value = (double) preview_fps_frames
+                        * (double) G_USEC_PER_SEC / (double) (now - preview_fps_window_start);
+                    preview_fps_frames = 0;
+                    preview_fps_window_start = now;
                 }
             }
         }
@@ -5305,6 +5483,31 @@ preview_video_input_fd (void)
         && preview_video_frame_fill >= (size_t) preview_video_stream_frame_bytes)
         return -1;
     return preview_video_read_fd;
+}
+
+/* How long the event loop may block before the preview needs attention, in
+ * microseconds; 0 means no preview timeout is needed. While a whole frame is
+ * buffered this is the time left until its display slot, so it is shown
+ * exactly at the target frame rate instead of on the next coarse poll. */
+gint64
+preview_video_timeout_us (void)
+{
+    gint64 interval;
+    gint64 now;
+
+    if (!preview_animating)
+        return 0;
+
+    interval = (gint64) (1000000.0 / PREVIEW_VIDEO_FPS);
+
+    if (preview_video_stream_frame_bytes <= 0 || preview_last_frame_time == 0
+        || preview_video_frame_fill < (size_t) preview_video_stream_frame_bytes)
+        return interval;  /* heartbeat: also drives the stall watchdog */
+
+    now = g_get_monotonic_time ();
+    if (now - preview_last_frame_time >= interval)
+        return 1000;
+    return interval - (now - preview_last_frame_time);
 }
 
 void
@@ -5528,23 +5731,26 @@ preview_render (void)
         x = outer_x + 1;
         y = outer_y + 1;
 
-        // draw border around the preview pane
-        SLtt_goto_rc (outer_y, outer_x);
-        SLtt_write_string ("+");
-        for (i = 0; i < outer_w - 2; i++)
-            SLtt_write_string ("-");
-        SLtt_write_string ("x");
-        SLtt_goto_rc (outer_y + outer_h - 1, outer_x);
-        SLtt_write_string ("+");
-        for (i = 0; i < outer_w - 2; i++)
-            SLtt_write_string ("-");
-        SLtt_write_string ("+");
-        for (i = 1; i < outer_h - 1; i++)
+        // draw border around the preview pane (the overlay keeps it intact)
+        if (!preview_overlay_active)
         {
-            SLtt_goto_rc (outer_y + i, outer_x);
-            SLtt_write_string ("|");
-            SLtt_goto_rc (outer_y + i, outer_x + outer_w - 1);
-            SLtt_write_string ("|");
+            SLtt_goto_rc (outer_y, outer_x);
+            SLtt_write_string ("+");
+            for (i = 0; i < outer_w - 2; i++)
+                SLtt_write_string ("-");
+            SLtt_write_string ("x");
+            SLtt_goto_rc (outer_y + outer_h - 1, outer_x);
+            SLtt_write_string ("+");
+            for (i = 0; i < outer_w - 2; i++)
+                SLtt_write_string ("-");
+            SLtt_write_string ("+");
+            for (i = 1; i < outer_h - 1; i++)
+            {
+                SLtt_goto_rc (outer_y + i, outer_x);
+                SLtt_write_string ("|");
+                SLtt_goto_rc (outer_y + i, outer_x + outer_w - 1);
+                SLtt_write_string ("|");
+            }
         }
     }
 
@@ -5644,14 +5850,25 @@ preview_render (void)
         }
     }
 
-    if (preview_cached_kind == 1 && preview_cached_data != NULL)
+    if (preview_cached_kind == 1 && preview_cached_data != NULL
+        && (preview_generation != preview_drawn_generation || !preview_overlay_active))
     {
         /* Synchronized output (DECSET 2026): terminals that support it present
          * the frame atomically instead of painting the sixel while it is still
          * being received. Unsupported terminals ignore the mode. */
         SLtt_write_string ("\033[?2026h");
         SLtt_goto_rc (y, x);
-        SLtt_write_string (preview_cached_data);
+        /* SLtt_write_string() parses the payload byte by byte, which is very
+         * slow for a whole sixel frame; write the image directly instead. */
+        SLtt_flush_output ();
+        {
+            size_t sixel_len = strlen (preview_cached_data);
+            ssize_t wr = write (STDOUT_FILENO, preview_cached_data, sixel_len);
+
+            (void) wr;
+        }
+        SLtt_write_string ("\033[?2026l");
+        preview_drawn_generation = preview_generation;
     }
     else if (preview_cached_kind == 2 && preview_cached_data != NULL)
     {
@@ -5744,9 +5961,6 @@ preview_render (void)
             SLtt_write_string (caprow);
         }
     }
-
-    if (preview_cached_kind == 1 && preview_cached_data != NULL)
-        SLtt_write_string ("\033[?2026l");
 
     preview_overlay_active = TRUE;
     SLtt_set_cursor_visibility (1);
