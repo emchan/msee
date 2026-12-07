@@ -3820,7 +3820,7 @@ static double preview_fps_value = 0.0;
 #define PREVIEW_VIDEO_SPEED_STEP 0.5
 #define PREVIEW_VIDEO_SPEED_MIN 0.5
 #define PREVIEW_VIDEO_BAR_MIN 12
-#define PREVIEW_VIDEO_HINT "Space:play [ ]:5% < >:frame +/-:speed Home/End"
+#define PREVIEW_VIDEO_HINT "Space:play [ ]:5% < >:frame +/-:speed Home/End r:rename"
 /* Give up on a stream that stops producing data for this long. */
 #define PREVIEW_VIDEO_STALL_US (5 * G_USEC_PER_SEC)
 
@@ -5693,6 +5693,22 @@ preview_video_key (int key)
     case KEY_HOME:
         preview_video_seek (0.0);
         return TRUE;
+
+    case 'r':
+    {
+        WPanel *panel = (left_panel != NULL) ? left_panel : right_panel;
+
+        if (panel != NULL)
+        {
+            gboolean was_paused = preview_video_paused;
+
+            /* Stop feeding frames while the modal rename dialog is up. */
+            preview_video_paused = TRUE;
+            rename_cmd_local (panel);
+            preview_video_paused = was_paused;
+        }
+        return TRUE;
+    }
 
     case KEY_END:
     {

@@ -1415,6 +1415,16 @@ file_mask_dialog (file_op_context_t *ctx, gboolean only_one, const char *format,
             QUICK_END,
             // clang-format on
         };
+        quick_widget_t *qw;
+
+        /* Keep the prefilled file name when the user starts typing: editing it
+         * from the end is more useful for a rename than replacing it. */
+        for (qw = quick_widgets; qw->widget_type != quick_end; qw++)
+            if (qw->widget_type == quick_input && qw->u.input.result == &dest_dir)
+            {
+                qw->u.input.keep_text = TRUE;
+                qw->u.input.cursor_before_ext = TRUE;
+            }
 
         WRect r = { -1, -1, 0, fmd_xlen };
 

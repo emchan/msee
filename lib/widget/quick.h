@@ -301,6 +301,8 @@ struct quick_widget_t
             input_complete_t completion_flags;
             gboolean is_passwd;  // TRUE -- is password
             gboolean strip_passwd;
+            gboolean keep_text;  // TRUE -- don't clear the prefilled text on the first key
+            gboolean cursor_before_ext;  // TRUE -- put the cursor before the file extension
             const char *histname;
             char **result;
         } input;

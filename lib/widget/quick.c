@@ -71,6 +71,19 @@ quick_create_input (int y, int x, const quick_widget_t *qw)
 
     in->is_password = qw->u.input.is_passwd;
     in->strip_password = qw->u.input.strip_passwd;
+    if (qw->u.input.keep_text)
+    {
+        in->first = FALSE;
+
+        /* Let the user edit the base name while keeping the extension. */
+        if (qw->u.input.cursor_before_ext)
+        {
+            const char *dot = strrchr (in->buffer->str, '.');
+
+            if (dot != NULL && dot != in->buffer->str)
+                in->point = str_length2 (in->buffer->str, (int) (dot - in->buffer->str));
+        }
+    }
 
     return in;
 }
