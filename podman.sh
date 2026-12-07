@@ -31,7 +31,7 @@ exec podman run --rm -it \
     echo "Downloaded test media to /src (test-image.jpg, test-video.mp4)"
 
     # Install opencode
-    curl -fsSL https://opencode.ai/install | bash
+    curl -fsSL https://opencode.ai/v2/install | bash
     export PATH="$HOME/.opencode/bin:$PATH"
     grep -q ".opencode/bin" /root/.bashrc 2>/dev/null || echo "export PATH=\"\$HOME/.opencode/bin:\$PATH\"" >> /root/.bashrc
 
