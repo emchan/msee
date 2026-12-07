@@ -3816,7 +3816,7 @@ static double preview_fps_value = 0.0;
 #define PREVIEW_VIDEO_SPEED_STEP 0.5
 #define PREVIEW_VIDEO_SPEED_MIN 0.5
 #define PREVIEW_VIDEO_BAR_MIN 12
-#define PREVIEW_VIDEO_HINT "Space:play [ ]:30s < >:frame +/-:speed Home/End"
+#define PREVIEW_VIDEO_HINT "Space:play [ ]:5% < >:frame +/-:speed Home/End"
 /* Give up on a stream that stops producing data for this long. */
 #define PREVIEW_VIDEO_STALL_US (5 * G_USEC_PER_SEC)
 
@@ -5611,11 +5611,11 @@ preview_video_key (int key)
         return TRUE;
 
     case '[':
-        preview_video_seek (preview_video_current_ts - 30.0);
+        preview_video_seek (preview_video_current_ts - preview_video_duration * 0.05);
         return TRUE;
 
     case ']':
-        preview_video_seek (preview_video_current_ts + 30.0);
+        preview_video_seek (preview_video_current_ts + preview_video_duration * 0.05);
         return TRUE;
 
     case KEY_LEFT:
@@ -5730,7 +5730,7 @@ preview_video_info_line (double duration, double ts, char *info, size_t info_siz
 
     g_snprintf (timebuf, sizeof (timebuf), "%02d:%02d.%02d/%02d:%02d.%02d",
                 cur_sec / 60, cur_sec % 60, cur_cs, total_sec / 60, total_sec % 60, total_cs);
-    g_snprintf (framebuf, sizeof (framebuf), "f%d",
+    g_snprintf (framebuf, sizeof (framebuf), "f%06d",
                 (preview_video_frame_duration > 0.0)
                     ? (int) (ts / preview_video_frame_duration + 0.5) : 0);
     if (preview_video_paused)
