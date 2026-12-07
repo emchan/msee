@@ -39,7 +39,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 #include <glib/gstdio.h>
@@ -3788,6 +3790,8 @@ static double preview_video_current_ts = 0.0;
 #define PREVIEW_VIDEO_BAR_MIN 12
 
 static FILE *preview_video_stream = NULL;
+static pid_t preview_video_pid = -1;
+static int preview_video_read_fd = -1;
 static int preview_video_stream_w = 0;
 static int preview_video_stream_h = 0;
 static int preview_video_stream_frame_bytes = 0;
@@ -4313,8 +4317,15 @@ preview_run_command (const char *cmd)
     GString *out;
     char buf[4096];
     size_t n;
+    gchar *quoted_cmd;
+    char *timed_cmd;
 
-    fp = popen (cmd, "r");
+    quoted_cmd = g_shell_quote (cmd);
+    timed_cmd = g_strdup_printf ("timeout 3 sh -c %s", quoted_cmd);
+    g_free (quoted_cmd);
+
+    fp = popen (timed_cmd, "r");
+    g_free (timed_cmd);
     if (fp == NULL)
         return NULL;
 
@@ -4339,15 +4350,27 @@ preview_run_argv (char **argv)
     gchar *out = NULL;
     gint status = 0;
     GString *result;
+    GPtrArray *targv;
+    guint i;
 
-    if (!g_spawn_sync (NULL, argv, NULL,
+    targv = g_ptr_array_new ();
+    g_ptr_array_add (targv, (gpointer) "timeout");
+    g_ptr_array_add (targv, (gpointer) "3");
+    for (i = 0; argv[i] != NULL; i++)
+        g_ptr_array_add (targv, (gpointer) argv[i]);
+    g_ptr_array_add (targv, NULL);
+
+    if (!g_spawn_sync (NULL, (char **) targv->pdata, NULL,
                        G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL
                            | G_SPAWN_LEAVE_DESCRIPTORS_OPEN,
                        NULL, NULL, &out, NULL, &status, &error))
     {
         g_clear_error (&error);
+        g_ptr_array_free (targv, TRUE);
         return NULL;
     }
+
+    g_ptr_array_free (targv, TRUE);
 
     result = g_string_new (out != NULL ? out : "");
     g_free (out);
@@ -4381,13 +4404,92 @@ preview_video_frame_write (const guchar *data, size_t len)
     return ftruncate (preview_video_frame_fd, (off_t) len) == 0;
 }
 
+static gboolean
+preview_read_stream_with_timeout (int fd, guchar *buf, size_t len, int timeout_ms, gboolean *timed_out)
+{
+    size_t off = 0;
+
+    if (timed_out != NULL)
+        *timed_out = FALSE;
+    if (fd < 0 || buf == NULL)
+        return FALSE;
+
+    while (off < len)
+    {
+        struct pollfd pfd;
+        int pr;
+
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        pr = poll (&pfd, 1, timeout_ms);
+        if (pr < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            if (timed_out != NULL)
+                *timed_out = FALSE;
+            return FALSE;
+        }
+        if (pr == 0)
+        {
+            // timed out waiting for the next frame
+            if (timed_out != NULL)
+                *timed_out = TRUE;
+            return FALSE;
+        }
+
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0)
+            return FALSE;
+
+        if ((pfd.revents & (POLLIN | POLLHUP)) != 0)
+        {
+            ssize_t n = read (fd, buf + off, len - off);
+
+            if (n < 0)
+            {
+                if (errno == EINTR || errno == EAGAIN)
+                    continue;
+                return FALSE;
+            }
+            if (n == 0)
+                return FALSE;
+            off += (size_t) n;
+        }
+    }
+
+    return TRUE;
+}
+
 static void
 preview_video_stream_stop (void)
 {
     if (preview_video_stream != NULL)
     {
+        /* Should not normally be used, but keep safe. */
         pclose (preview_video_stream);
         preview_video_stream = NULL;
+    }
+
+    if (preview_video_read_fd >= 0)
+    {
+        close (preview_video_read_fd);
+        preview_video_read_fd = -1;
+    }
+
+    if (preview_video_pid > 0)
+    {
+        int status;
+
+        kill (preview_video_pid, SIGTERM);
+        /* reap without hanging; if still running, force kill */
+        if (waitpid (preview_video_pid, &status, WNOHANG) == 0)
+        {
+            kill (preview_video_pid, SIGKILL);
+            waitpid (preview_video_pid, &status, 0);
+        }
+        preview_video_pid = -1;
     }
 
     if (preview_video_frame_fd >= 0)
@@ -4419,6 +4521,8 @@ preview_video_stream_start (const char *path, int px_w, int px_h, double start_t
     char cmd[8192];
     char *tmpl;
     int fd;
+    int pipefd[2];
+    pid_t pid;
 
     preview_video_stream_stop ();
     if (px_w <= 0 || px_h <= 0)
@@ -4434,9 +4538,33 @@ preview_video_stream_start (const char *path, int px_w, int px_h, double start_t
                 start_ts, quoted, 1.0 / PREVIEW_VIDEO_SPEED, PREVIEW_VIDEO_FPS, px_w, px_h, px_w, px_h);
     g_free (quoted);
 
-    preview_video_stream = popen (cmd, "r");
-    if (preview_video_stream == NULL)
+    if (pipe (pipefd) != 0)
         return;
+
+    pid = fork ();
+    if (pid < 0)
+    {
+        close (pipefd[0]);
+        close (pipefd[1]);
+        return;
+    }
+
+    if (pid == 0)
+    {
+        close (pipefd[0]);
+        if (pipefd[1] != STDOUT_FILENO)
+        {
+            dup2 (pipefd[1], STDOUT_FILENO);
+            close (pipefd[1]);
+        }
+        /* keep stderr redirected by command; ensure stdin is /dev/null-ish via shell */
+        execl ("/bin/sh", "sh", "-c", cmd, (char *) NULL);
+        _exit (127);
+    }
+
+    close (pipefd[1]);
+    preview_video_read_fd = pipefd[0];
+    preview_video_pid = pid;
 
     preview_video_stream_w = px_w;
     preview_video_stream_h = px_h;
@@ -4771,7 +4899,7 @@ preview_video_hook (void *data)
         return;
 
     fe = panel_current_entry (source_panel);
-    if (fe == NULL || !preview_is_video (fe->fname->str) || preview_video_stream == NULL)
+    if (fe == NULL || !preview_is_video (fe->fname->str) || preview_video_read_fd < 0)
     {
         delete_hook (&idle_hook, preview_video_hook);
         preview_video_stream_stop ();
@@ -4802,10 +4930,9 @@ preview_video_hook (void *data)
     if (preview_video_stream_frame_bytes > 0 && preview_video_frame_buf != NULL
         && preview_video_frame_fd >= 0)
     {
-        size_t n = fread (preview_video_frame_buf, 1, preview_video_stream_frame_bytes,
-                          preview_video_stream);
-
-        if (n == (size_t) preview_video_stream_frame_bytes
+        gboolean timed_out = FALSE;
+        if (preview_read_stream_with_timeout (preview_video_read_fd, preview_video_frame_buf,
+                                              (size_t) preview_video_stream_frame_bytes, 3000, &timed_out)
             && preview_video_frame_write (preview_video_frame_buf,
                                           preview_video_stream_frame_bytes))
         {
@@ -4842,12 +4969,15 @@ preview_video_hook (void *data)
             preview_last_frame_time = now;
             mc_refresh ();
         }
-        else
+        else if (!timed_out)
         {
+            // frame could not be read in time / stream failed: stop the preview animation
             preview_video_stream_failed = TRUE;
             preview_video_stream_stop ();
             preview_animating = FALSE;
         }
+        /* On frame read timeout we simply skip the frame and keep the animation
+         * alive; it will be retried on the next idle pass. */
     }
     else
     {
@@ -5094,33 +5224,40 @@ preview_render (void)
         if (new_selection)
             preview_generate (path, width, height);
 
-        if (preview_is_video (fe->fname->str) && terminal_supports_sixel ()
-            && preview_video_duration > 0.0 && preview_cached_kind == 0
-            && preview_cached_data == NULL)
+        if (preview_is_video (fe->fname->str) && terminal_supports_sixel () && preview_video_duration > 0.0)
         {
-            if (new_selection || (preview_video_stream == NULL && !preview_video_stream_failed))
+            /* Keep the frame loop running for as long as the animation is alive. The
+             * frame read inside the idle hook applies its own timeout to every frame. */
+            if (preview_animating || new_selection)
             {
-                int cell_w, cell_h;
-
                 if (new_selection)
+                {
                     preview_video_stream_failed = FALSE;
-                preview_cell_pixels (&cell_w, &cell_h);
-                preview_video_stream_start (path, width * cell_w, height * cell_h, 0.0);
-                preview_video_current_ts = 0.0;
-                preview_last_frame_time = 0;
+                    {
+                        int cell_w, cell_h;
+
+                        preview_cell_pixels (&cell_w, &cell_h);
+                        preview_video_stream_start (path, width * cell_w, height * cell_h, 0.0);
+                        preview_video_current_ts = 0.0;
+                        preview_last_frame_time = 0;
+                    }
+                }
                 preview_animating = TRUE;
+                if (!hook_present (idle_hook, preview_video_hook))
+                    add_hook (&idle_hook, preview_video_hook, NULL);
             }
-            if (!hook_present (idle_hook, preview_video_hook))
-                add_hook (&idle_hook, preview_video_hook, NULL);
-        }
-        else
-        {
-            if (preview_animating || preview_video_stream != NULL)
+            else
             {
                 delete_hook (&idle_hook, preview_video_hook);
                 preview_video_stream_stop ();
                 preview_animating = FALSE;
             }
+        }
+        else
+        {
+            delete_hook (&idle_hook, preview_video_hook);
+            preview_video_stream_stop ();
+            preview_animating = FALSE;
         }
     }
 
