@@ -3753,6 +3753,10 @@ panel_key (WPanel *panel, int key)
         return MSG_HANDLED;
     }
 
+    /* Playback hotkeys take precedence while a video preview is playing. */
+    if (preview_video_key (key))
+        return MSG_HANDLED;
+
     command = widget_lookup_key (WIDGET (panel), key);
     if (command != CK_IgnoreKey)
         return panel_execute_cmd (panel, command);
@@ -3794,9 +3798,14 @@ gboolean preview_enabled = TRUE;
 
 static gboolean preview_animating = FALSE;
 static gboolean preview_overlay_active = FALSE;
+static gboolean preview_video_paused = FALSE;
+static int preview_video_step = 0;  /* frames still allowed while paused (after a seek) */
 static gint64 preview_last_frame_time = 0;
 static double preview_video_duration = 0.0;
 static double preview_video_current_ts = 0.0;
+static double preview_video_speed = 1.0;
+static double preview_video_frame_duration = 1.0 / 3.0;
+static int preview_hint_frames = 0;  /* frames left to show the hotkey hint */
 
 /* Measured rate of frames actually drawn in the preview pane. */
 static guint preview_fps_frames = 0;
@@ -3804,8 +3813,10 @@ static gint64 preview_fps_window_start = 0;
 static double preview_fps_value = 0.0;
 
 #define PREVIEW_VIDEO_FPS 3.0
-#define PREVIEW_VIDEO_SPEED 1.0
+#define PREVIEW_VIDEO_SPEED_STEP 0.5
+#define PREVIEW_VIDEO_SPEED_MIN 0.5
 #define PREVIEW_VIDEO_BAR_MIN 12
+#define PREVIEW_VIDEO_HINT "Space:play [ ]:30s < >:frame +/-:speed Home/End"
 /* Give up on a stream that stops producing data for this long. */
 #define PREVIEW_VIDEO_STALL_US (5 * G_USEC_PER_SEC)
 
@@ -3815,7 +3826,6 @@ static int preview_video_read_fd = -1;
 static int preview_video_stream_w = 0;
 static int preview_video_stream_h = 0;
 static int preview_video_stream_frame_bytes = 0;
-static guint64 preview_video_stream_frames = 0;
 static gboolean preview_video_stream_failed = FALSE;
 static int preview_video_frame_fd = -1;
 static guchar *preview_video_frame_buf = NULL;
@@ -4911,7 +4921,6 @@ preview_video_stream_stop (void)
     preview_video_stream_w = 0;
     preview_video_stream_h = 0;
     preview_video_stream_frame_bytes = 0;
-    preview_video_stream_frames = 0;
 }
 
 static void
@@ -4935,7 +4944,7 @@ preview_video_stream_start (const char *path, int px_w, int px_h, double start_t
                 "-vf \"setpts=%f*PTS,fps=%f,scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
                 "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black\" "
                 "-f rawvideo -pix_fmt rgb24 - 2>/dev/null",
-                start_ts, quoted, 1.0 / PREVIEW_VIDEO_SPEED, PREVIEW_VIDEO_FPS, px_w, px_h, px_w, px_h);
+                start_ts, quoted, 1.0 / preview_video_speed, PREVIEW_VIDEO_FPS, px_w, px_h, px_w, px_h);
     g_free (quoted);
 
     if (pipe (pipefd) != 0)
@@ -4969,8 +4978,7 @@ preview_video_stream_start (const char *path, int px_w, int px_h, double start_t
     preview_video_stream_w = px_w;
     preview_video_stream_h = px_h;
     preview_video_stream_frame_bytes = px_w * px_h * 3;
-    preview_video_stream_frames =
-        (guint64) (start_ts * PREVIEW_VIDEO_FPS / PREVIEW_VIDEO_SPEED);
+    preview_video_current_ts = start_ts;
     preview_video_frame_fill = 0;
     preview_video_last_data_time = g_get_monotonic_time ();
 
@@ -5160,6 +5168,25 @@ preview_generate (const char *path, int width, int height)
             g_free (dur_str);
             g_free (preview_video_duration_path);
             preview_video_duration_path = g_strdup (path);
+
+            /* source frame duration, used by the frame-step hotkeys */
+            preview_video_frame_duration = 1.0 / PREVIEW_VIDEO_FPS;
+            g_snprintf (cmd, sizeof (cmd),
+                        "ffprobe -v error -select_streams v:0 -show_entries stream=avg_frame_rate -of default=noprint_wrappers=1:nokey=1 %s 2>/dev/null",
+                        quoted);
+            {
+                char *fps_str = preview_run_command (cmd);
+
+                if (fps_str != NULL)
+                {
+                    int num = 0;
+                    int den = 0;
+
+                    if (sscanf (fps_str, "%d/%d", &num, &den) == 2 && num > 0 && den > 0)
+                        preview_video_frame_duration = (double) den / (double) num;
+                    g_free (fps_str);
+                }
+            }
         }
 
         if (terminal_supports_sixel () && have_ffprobe && have_ffmpeg && have_convert)
@@ -5348,6 +5375,15 @@ preview_video_hook (void *data)
 
     now = g_get_monotonic_time ();
 
+    /* While paused the stream is left running (and blocked on a full pipe);
+     * nothing is read or displayed unless a seek asked for one frame. */
+    if (preview_video_paused && preview_video_step <= 0)
+    {
+        vfs_path_free (vpath, TRUE);
+        g_free (path);
+        return;
+    }
+
     if (preview_video_stream_frame_bytes > 0 && preview_video_frame_buf != NULL
         && preview_video_frame_fd >= 0)
     {
@@ -5372,13 +5408,6 @@ preview_video_hook (void *data)
         else if (preview_video_frame_fill >= (size_t) preview_video_stream_frame_bytes)
         {
             preview_video_frame_fill = 0;
-
-            preview_video_current_ts = (double) preview_video_stream_frames * PREVIEW_VIDEO_SPEED
-                / PREVIEW_VIDEO_FPS;
-            while (preview_video_duration > 0.0
-                   && preview_video_current_ts >= preview_video_duration)
-                preview_video_current_ts -= preview_video_duration;
-            preview_video_stream_frames++;
 
             MC_PTR_FREE (preview_cached_data);
 
@@ -5421,6 +5450,21 @@ preview_video_hook (void *data)
             preview_generation++;
             preview_last_frame_time = now;
             mc_refresh ();
+
+            /* advance the playback position by one preview frame */
+            if (!preview_video_paused)
+            {
+                preview_video_current_ts += preview_video_speed / PREVIEW_VIDEO_FPS;
+                while (preview_video_duration > 0.0
+                       && preview_video_current_ts >= preview_video_duration)
+                    preview_video_current_ts -= preview_video_duration;
+            }
+
+            if (preview_video_paused && preview_video_step > 0)
+                preview_video_step--;
+
+            if (preview_hint_frames > 0)
+                preview_hint_frames--;
 
             /* measure the rate of frames actually drawn */
             if (preview_fps_window_start == 0)
@@ -5479,6 +5523,8 @@ preview_video_input_fd (void)
 {
     if (!preview_animating || preview_video_read_fd < 0)
         return -1;
+    if (preview_video_paused && preview_video_step <= 0)
+        return -1;
     if (preview_video_stream_frame_bytes > 0
         && preview_video_frame_fill >= (size_t) preview_video_stream_frame_bytes)
         return -1;
@@ -5500,6 +5546,10 @@ preview_video_timeout_us (void)
 
     interval = (gint64) (1000000.0 / PREVIEW_VIDEO_FPS);
 
+    /* While paused nothing is displayed, so just keep a slow heartbeat. */
+    if (preview_video_paused)
+        return interval;
+
     if (preview_video_stream_frame_bytes <= 0 || preview_last_frame_time == 0
         || preview_video_frame_fill < (size_t) preview_video_stream_frame_bytes)
         return interval;  /* heartbeat: also drives the stall watchdog */
@@ -5508,6 +5558,106 @@ preview_video_timeout_us (void)
     if (now - preview_last_frame_time >= interval)
         return 1000;
     return interval - (now - preview_last_frame_time);
+}
+
+/* Restart the stream at ts, clamped to the clip. */
+static void
+preview_video_seek (double ts)
+{
+    int px_w = preview_video_stream_w;
+    int px_h = preview_video_stream_h;
+    char *path = g_strdup (preview_cached_path);
+
+    if (preview_video_duration > 0.0)
+    {
+        if (ts < 0.0)
+            ts = 0.0;
+        if (ts >= preview_video_duration)
+            ts = MAX (0.0, preview_video_duration - 0.05);
+    }
+    else if (ts < 0.0)
+        ts = 0.0;
+
+    preview_video_current_ts = ts;
+    preview_last_frame_time = 0;
+    preview_video_stream_failed = FALSE;
+
+    /* Show the seek target even while paused. */
+    if (preview_video_paused)
+        preview_video_step = 1;
+
+    if (path != NULL && px_w > 0 && px_h > 0)
+        preview_video_stream_start (path, px_w, px_h, ts);
+    g_free (path);
+
+    mc_refresh ();
+}
+
+/* Handle playback hotkeys while a video preview is active. Returns TRUE when
+ * the key was consumed. */
+gboolean
+preview_video_key (int key)
+{
+    if (!preview_animating)
+        return FALSE;
+
+    switch (key)
+    {
+    case ' ':
+        preview_video_paused = !preview_video_paused;
+        if (!preview_video_paused)
+            preview_video_step = 0;
+        mc_refresh ();
+        return TRUE;
+
+    case '[':
+        preview_video_seek (preview_video_current_ts - 30.0);
+        return TRUE;
+
+    case ']':
+        preview_video_seek (preview_video_current_ts + 30.0);
+        return TRUE;
+
+    case KEY_LEFT:
+    case KEY_RIGHT:
+        /* Stepping frames only makes sense while paused. */
+        preview_video_paused = TRUE;
+        preview_video_seek (preview_video_current_ts + (key == KEY_RIGHT
+                                                       ? preview_video_frame_duration
+                                                       : -preview_video_frame_duration));
+        return TRUE;
+
+    case '+':
+        preview_video_speed += PREVIEW_VIDEO_SPEED_STEP;
+        preview_video_seek (preview_video_current_ts);
+        return TRUE;
+
+    case '-':
+        if (preview_video_speed > PREVIEW_VIDEO_SPEED_MIN)
+        {
+            preview_video_speed -= PREVIEW_VIDEO_SPEED_STEP;
+            preview_video_seek (preview_video_current_ts);
+        }
+        return TRUE;
+
+    case KEY_HOME:
+        preview_video_seek (0.0);
+        return TRUE;
+
+    case KEY_END:
+    {
+        /* 95% of the clip, or the last 30 seconds, whichever is longer */
+        double target = preview_video_duration * 0.95;
+
+        if (preview_video_duration - 30.0 > target)
+            target = preview_video_duration - 30.0;
+        preview_video_seek (target);
+        return TRUE;
+    }
+
+    default:
+        return FALSE;
+    }
 }
 
 void
@@ -5539,7 +5689,7 @@ preview_restore_panel (void)
 
     if (widget_get_state (w, WST_VISIBLE))
     {
-        int preview_h = w->rect.lines / 3;
+        int preview_h = w->rect.lines / 2;
         int preview_y = w->rect.y + w->rect.lines - preview_h;
 
         // bypass widget_draw(): the panel's owner group may not be active
@@ -5553,55 +5703,76 @@ preview_restore_panel (void)
     }
 }
 
+/* Build the info line shown above the progress bar: timestamp, source frame
+ * number and playback state. */
+static void
+preview_video_info_line (double duration, double ts, char *info, size_t info_size)
+{
+    char timebuf[64];
+    char framebuf[32];
+    char statebuf[32];
+    int total_sec = (int) duration;
+    int cur_sec = (int) ts;
+    int total_cs = (int) ((duration - (double) total_sec) * 100.0);
+    int cur_cs = (int) ((ts - (double) cur_sec) * 100.0);
+
+    /* Briefly show the playback hotkeys when a video starts. */
+    if (preview_hint_frames > 0)
+    {
+        g_snprintf (info, info_size, "%s", PREVIEW_VIDEO_HINT);
+        return;
+    }
+
+    if (total_cs > 99)
+        total_cs = 99;
+    if (cur_cs > 99)
+        cur_cs = 99;
+
+    g_snprintf (timebuf, sizeof (timebuf), "%02d:%02d.%02d/%02d:%02d.%02d",
+                cur_sec / 60, cur_sec % 60, cur_cs, total_sec / 60, total_sec % 60, total_cs);
+    g_snprintf (framebuf, sizeof (framebuf), "f%d",
+                (preview_video_frame_duration > 0.0)
+                    ? (int) (ts / preview_video_frame_duration + 0.5) : 0);
+    if (preview_video_paused)
+        g_snprintf (statebuf, sizeof (statebuf), "PAUSE");
+    else
+        g_snprintf (statebuf, sizeof (statebuf), "%.1ffps", preview_fps_value);
+    if (preview_video_speed != 1.0)
+    {
+        char speedbuf[16];
+
+        g_snprintf (speedbuf, sizeof (speedbuf), " %0.1fx", preview_video_speed);
+        g_strlcat (statebuf, speedbuf, sizeof (statebuf));
+    }
+
+    g_snprintf (info, info_size, "%s %s %s", timebuf, framebuf, statebuf);
+}
+
 static void
 preview_video_caption (const char *fname, int width, double duration, double ts,
                        char *caption, size_t caption_size, int *bar_offset, int *bar_width)
 {
-    char time_full[64];
-    char time_short[64];
     char pctbuf[32];
-    char fpsbuf[32];
     char bar[512];
-    const char *time_str;
     int fname_len = (int) strlen (fname);
     int fname_used;
-    int time_len;
     int pct_len;
-    int fps_len;
     int overhead;
     int total_sec = (int) duration;
-    int cur_sec = (int) ts;
     int pct = (total_sec > 0) ? (int) (ts / duration * 100.0) : 0;
-    int include_pct = 1;
     int filled;
     int i;
 
-    g_snprintf (time_full, sizeof (time_full), "%02d:%02d/%02d:%02d",
-                cur_sec / 60, cur_sec % 60, total_sec / 60, total_sec % 60);
-    g_snprintf (time_short, sizeof (time_short), "%02d:%02d", cur_sec / 60, cur_sec % 60);
     g_snprintf (pctbuf, sizeof (pctbuf), "%d%%", pct);
-    g_snprintf (fpsbuf, sizeof (fpsbuf), "%.1ffps", preview_fps_value);
     pct_len = (int) strlen (pctbuf);
-    fps_len = (int) strlen (fpsbuf);
-
-    // prefer the fullest caption that still leaves a reasonably long bar
-    time_str = time_full;
-    time_len = (int) strlen (time_str);
-    overhead = time_len + pct_len + fps_len + 6;
+    overhead = pct_len + 4;
     *bar_width = width - overhead - fname_len;
 
     if (*bar_width < PREVIEW_VIDEO_BAR_MIN)
     {
-        time_str = time_short;
-        time_len = (int) strlen (time_str);
-        overhead = time_len + pct_len + fps_len + 6;
-        *bar_width = width - overhead - fname_len;
-    }
-
-    if (*bar_width < PREVIEW_VIDEO_BAR_MIN)
-    {
-        include_pct = 0;
-        overhead = time_len + fps_len + 5;
+        /* Drop the percentage to keep a usable bar. */
+        pctbuf[0] = '\0';
+        overhead = 3;
         *bar_width = width - overhead - fname_len;
     }
 
@@ -5629,13 +5800,11 @@ preview_video_caption (const char *fname, int width, double duration, double ts,
     }
     bar[*bar_width] = '\0';
 
-    if (include_pct)
-        g_snprintf (caption, caption_size, "%.*s %s [%s] %s %s",
-                    fname_used, fname, time_str, bar, pctbuf, fpsbuf);
+    if (pctbuf[0] != '\0')
+        g_snprintf (caption, caption_size, "%.*s [%s] %s", fname_used, fname, bar, pctbuf);
     else
-        g_snprintf (caption, caption_size, "%.*s %s [%s] %s",
-                    fname_used, fname, time_str, bar, fpsbuf);
-    *bar_offset = fname_used + time_len + 3;
+        g_snprintf (caption, caption_size, "%.*s [%s]", fname_used, fname, bar);
+    *bar_offset = fname_used + 2;
 }
 
 static void
@@ -5715,7 +5884,7 @@ preview_render (void)
         int i;
 
         width = w->rect.cols - 4;
-        height = w->rect.lines / 3 - 3;  // preview occupies the bottom third
+        height = w->rect.lines / 2 - 4;  // preview occupies the bottom half
         if (width < 10 || height < 1)
         {
             preview_pending_clear ();
@@ -5724,7 +5893,7 @@ preview_render (void)
         }
 
         outer_w = width + 2;
-        outer_h = height + 3;  // image + caption + borders
+        outer_h = height + 4;  // image + info line + progress bar + borders
         outer_x = w->rect.x + (w->rect.cols - outer_w) / 2;
         outer_y = w->rect.y + w->rect.lines - outer_h;
 
@@ -5797,6 +5966,10 @@ preview_render (void)
                 if (new_selection)
                 {
                     preview_video_stream_failed = FALSE;
+                    preview_video_paused = FALSE;
+                    preview_video_step = 0;
+                    preview_video_speed = 1.0;
+                    preview_hint_frames = 8;
                     {
                         int cell_w, cell_h;
 
@@ -5930,6 +6103,24 @@ preview_render (void)
         }
     }
 
+    // info line above the progress bar: timestamp, frame number, playback state
+    {
+        char infoline[512];
+        int info_len;
+
+        if (preview_is_video (fe->fname->str) && terminal_supports_sixel ())
+            preview_video_info_line (preview_video_duration, preview_video_current_ts,
+                                     infoline, sizeof (infoline));
+        else
+            infoline[0] = '\0';
+        info_len = (int) strlen (infoline);
+        for (i = info_len; i < width && i < (int) sizeof (infoline) - 1; i++)
+            infoline[i] = ' ';
+        infoline[i] = '\0';
+        SLtt_goto_rc (y + height, x);
+        SLtt_write_string (infoline);
+    }
+
     // draw the file name as a caption at the bottom of the preview pane
     if (fe != NULL)
     {
@@ -5957,7 +6148,7 @@ preview_render (void)
 
         if (row_len > 0)
         {
-            SLtt_goto_rc (y + height, x);
+            SLtt_goto_rc (y + height + 1, x);
             SLtt_write_string (caprow);
         }
     }
@@ -6248,7 +6439,7 @@ panel_mouse_callback (Widget *w, mouse_msg_t msg, mouse_event_t *event)
             WPanel *source_panel = (left_panel != NULL) ? left_panel : right_panel;
             const file_entry_t *sfe = panel_current_entry (source_panel);
             int outer_w, outer_h, outer_x, outer_y;
-            int width, height;
+            int width;
             int progress_row;
             int bar_x, bar_end;
             int bar_offset, bar_width;
@@ -6257,12 +6448,11 @@ panel_mouse_callback (Widget *w, mouse_msg_t msg, mouse_event_t *event)
             char caption[512];
 
             outer_w = w->rect.cols - 2;
-            outer_h = w->rect.lines / 3;
+            outer_h = w->rect.lines / 2;
             outer_x = 1;
             outer_y = w->rect.lines - outer_h;
             width = outer_w - 2;
-            height = outer_h - 3;
-            progress_row = w->rect.lines - 2;  // caption/progress row, above the bottom border
+            progress_row = w->rect.lines - 2;  // progress bar row, above the bottom border
 
             if (event->y == outer_y && event->x == outer_x + outer_w - 1)
             {
@@ -6293,23 +6483,7 @@ panel_mouse_callback (Widget *w, mouse_msg_t msg, mouse_event_t *event)
                     pct = (bar_end - bar_x > 1) ? (rel_x * 100) / (bar_end - bar_x - 1) : 0;
 
                     if (preview_video_duration > 0.0)
-                    {
-                        char *vpath_str;
-                        vfs_path_t *vpath;
-                        int cell_w, cell_h;
-
-                        preview_video_current_ts = preview_video_duration * pct / 100.0;
-                        preview_video_stream_failed = FALSE;
-                        vpath = vfs_path_append_new (source_panel->cwd_vpath, sfe->fname->str, (char *) NULL);
-                        vpath_str = vfs_path_to_str_flags (vpath, 0, VPF_NONE);
-                        preview_cell_pixels (&cell_w, &cell_h);
-                        preview_video_stream_start (vpath_str, width * cell_w, height * cell_h,
-                                                    preview_video_current_ts);
-                        preview_last_frame_time = 0;
-                        vfs_path_free (vpath, TRUE);
-                        g_free (vpath_str);
-                        mc_refresh ();
-                    }
+                        preview_video_seek (preview_video_duration * pct / 100.0);
 
                     // prevent default handling
                     event->result.abort = FALSE;

@@ -2,7 +2,7 @@
 
 **msee** — “mc with the ability to *see*” — is a fork of
 [GNU Midnight Commander (mc)](https://midnight-commander.org/) that adds an integrated file
-previewer.  Previews are rendered inside a bordered pane in the lower third of the right
+previewer.  Previews are rendered inside a bordered pane in the lower half of the right
 panel using **sixel** graphics, so they work in sixel-capable terminals such as
 **Windows Terminal**.
 
@@ -10,7 +10,7 @@ panel using **sixel** graphics, so they work in sixel-capable terminals such as
 
 ## Features added on top of Midnight Commander
 
-- **Preview pane** in the lower third of the right panel, surrounded by a border, with the
+- **Preview pane** in the lower half of the right panel, surrounded by a border, with the
   selected file's name shown as a caption.
 - **Image previews** for common formats (PNG, JPEG, GIF, BMP, WebP, TIFF, XPM, PPM/PGM/PBM,
   HEIC/HEIF, AVIF) rendered as sixel by ImageMagick.
