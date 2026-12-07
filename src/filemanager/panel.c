@@ -3788,6 +3788,8 @@ static double preview_video_current_ts = 0.0;
 #define PREVIEW_VIDEO_FPS 3.0
 #define PREVIEW_VIDEO_SPEED 5.0
 #define PREVIEW_VIDEO_BAR_MIN 12
+/* Give up on a stream that stops producing data for this long. */
+#define PREVIEW_VIDEO_STALL_US (5 * G_USEC_PER_SEC)
 
 static FILE *preview_video_stream = NULL;
 static pid_t preview_video_pid = -1;
@@ -3799,6 +3801,10 @@ static guint64 preview_video_stream_frames = 0;
 static gboolean preview_video_stream_failed = FALSE;
 static int preview_video_frame_fd = -1;
 static guchar *preview_video_frame_buf = NULL;
+/* Bytes of the next frame already read from the stream. The read is done in
+ * non-blocking steps from the idle hook, so a slow ffmpeg never freezes the UI. */
+static size_t preview_video_frame_fill = 0;
+static gint64 preview_video_last_data_time = 0;
 static char *preview_video_frame_path = NULL;
 static char *preview_video_duration_path = NULL;
 
@@ -4310,6 +4316,32 @@ preview_has (const char *name)
     return FALSE;
 }
 
+/* A helper killed while writing a sixel image leaves an unterminated DCS
+ * sequence in the captured output. If that is sent to the terminal, the
+ * terminal keeps waiting for the end of the graphic and appears to hang, so
+ * always close the graphic before displaying the output. */
+static void
+preview_terminate_sixel (GString *out)
+{
+    const char *p;
+    int opened = 0;
+    int closed = 0;
+
+    for (p = out->str; p != NULL && *p != '\0'; p++)
+    {
+        if (p[0] == '\033' && p[1] == 'P')
+            opened++;
+        else if (p[0] == '\033' && p[1] == '\\')
+            closed++;
+    }
+
+    while (opened > closed)
+    {
+        g_string_append (out, "\033\\");
+        closed++;
+    }
+}
+
 static char *
 preview_run_command (const char *cmd)
 {
@@ -4321,7 +4353,7 @@ preview_run_command (const char *cmd)
     char *timed_cmd;
 
     quoted_cmd = g_shell_quote (cmd);
-    timed_cmd = g_strdup_printf ("timeout 3 sh -c %s", quoted_cmd);
+    timed_cmd = g_strdup_printf ("timeout -k 1 3 sh -c %s", quoted_cmd);
     g_free (quoted_cmd);
 
     fp = popen (timed_cmd, "r");
@@ -4340,6 +4372,7 @@ preview_run_command (const char *cmd)
     while (out->len > 0 && (out->str[out->len - 1] == '\n' || out->str[out->len - 1] == '\r'))
         g_string_truncate (out, out->len - 1);
 
+    preview_terminate_sixel (out);
     return g_string_free (out, FALSE);
 }
 
@@ -4355,6 +4388,8 @@ preview_run_argv (char **argv)
 
     targv = g_ptr_array_new ();
     g_ptr_array_add (targv, (gpointer) "timeout");
+    g_ptr_array_add (targv, (gpointer) "-k");
+    g_ptr_array_add (targv, (gpointer) "1");
     g_ptr_array_add (targv, (gpointer) "3");
     for (i = 0; argv[i] != NULL; i++)
         g_ptr_array_add (targv, (gpointer) argv[i]);
@@ -4374,6 +4409,7 @@ preview_run_argv (char **argv)
 
     result = g_string_new (out != NULL ? out : "");
     g_free (out);
+    preview_terminate_sixel (result);
     g_string_append (result, "\033[?25h");
     return g_string_free (result, FALSE);
 }
@@ -4404,62 +4440,80 @@ preview_video_frame_write (const guchar *data, size_t len)
     return ftruncate (preview_video_frame_fd, (off_t) len) == 0;
 }
 
+/* Read whatever is available on the stream without ever blocking the UI.
+ * Returns TRUE when at least one byte was added to the frame buffer.
+ * *stream_ended is set when the stream is closed or failed. */
 static gboolean
-preview_read_stream_with_timeout (int fd, guchar *buf, size_t len, int timeout_ms, gboolean *timed_out)
+preview_read_stream_step (int fd, guchar *buf, size_t len, size_t *fill, gboolean *stream_ended)
 {
-    size_t off = 0;
+    gboolean got_data = FALSE;
 
-    if (timed_out != NULL)
-        *timed_out = FALSE;
-    if (fd < 0 || buf == NULL)
+    if (stream_ended != NULL)
+        *stream_ended = FALSE;
+    if (fd < 0 || buf == NULL || fill == NULL)
+    {
+        if (stream_ended != NULL)
+            *stream_ended = TRUE;
         return FALSE;
+    }
 
-    while (off < len)
+    while (*fill < len)
     {
         struct pollfd pfd;
+        ssize_t n;
         int pr;
 
         pfd.fd = fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
 
-        pr = poll (&pfd, 1, timeout_ms);
+        pr = poll (&pfd, 1, 0);
         if (pr < 0)
         {
             if (errno == EINTR)
                 continue;
-            if (timed_out != NULL)
-                *timed_out = FALSE;
-            return FALSE;
+            if (stream_ended != NULL)
+                *stream_ended = TRUE;
+            break;
         }
         if (pr == 0)
-        {
-            // timed out waiting for the next frame
-            if (timed_out != NULL)
-                *timed_out = TRUE;
-            return FALSE;
-        }
+            break; /* no data right now: come back on the next idle pass */
 
         if ((pfd.revents & (POLLERR | POLLNVAL)) != 0)
-            return FALSE;
-
-        if ((pfd.revents & (POLLIN | POLLHUP)) != 0)
         {
-            ssize_t n = read (fd, buf + off, len - off);
+            if (stream_ended != NULL)
+                *stream_ended = TRUE;
+            break;
+        }
 
-            if (n < 0)
-            {
-                if (errno == EINTR || errno == EAGAIN)
-                    continue;
-                return FALSE;
-            }
-            if (n == 0)
-                return FALSE;
-            off += (size_t) n;
+        if ((pfd.revents & (POLLIN | POLLHUP)) == 0)
+            break;
+
+        n = read (fd, buf + *fill, len - *fill);
+        if (n > 0)
+        {
+            *fill += (size_t) n;
+            got_data = TRUE;
+        }
+        else if (n < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            if (stream_ended != NULL)
+                *stream_ended = TRUE;
+            break;
+        }
+        else
+        {
+            if (stream_ended != NULL)
+                *stream_ended = TRUE;
+            break;
         }
     }
 
-    return TRUE;
+    return got_data;
 }
 
 static void
@@ -4508,6 +4562,8 @@ preview_video_stream_stop (void)
     g_free (preview_video_frame_buf);
     preview_video_frame_buf = NULL;
 
+    preview_video_frame_fill = 0;
+    preview_video_last_data_time = 0;
     preview_video_stream_w = 0;
     preview_video_stream_h = 0;
     preview_video_stream_frame_bytes = 0;
@@ -4571,6 +4627,8 @@ preview_video_stream_start (const char *path, int px_w, int px_h, double start_t
     preview_video_stream_frame_bytes = px_w * px_h * 3;
     preview_video_stream_frames =
         (guint64) (start_ts * PREVIEW_VIDEO_FPS / PREVIEW_VIDEO_SPEED);
+    preview_video_frame_fill = 0;
+    preview_video_last_data_time = g_get_monotonic_time ();
 
     if (g_file_test ("/dev/shm", G_FILE_TEST_IS_DIR) && access ("/dev/shm", W_OK) == 0)
         tmpl = g_strdup_printf ("/dev/shm/msee-frame-XXXXXX");
@@ -4919,65 +4977,84 @@ preview_video_hook (void *data)
     }
 
     now = g_get_monotonic_time ();
-    if (preview_last_frame_time != 0
-        && (now - preview_last_frame_time) < (gint64) (1000000.0 / PREVIEW_VIDEO_FPS))
-    {
-        vfs_path_free (vpath, TRUE);
-        g_free (path);
-        return;
-    }
 
     if (preview_video_stream_frame_bytes > 0 && preview_video_frame_buf != NULL
         && preview_video_frame_fd >= 0)
     {
-        gboolean timed_out = FALSE;
-        if (preview_read_stream_with_timeout (preview_video_read_fd, preview_video_frame_buf,
-                                              (size_t) preview_video_stream_frame_bytes, 3000, &timed_out)
-            && preview_video_frame_write (preview_video_frame_buf,
-                                          preview_video_stream_frame_bytes))
+        gboolean stream_ended = FALSE;
+        gboolean got_data;
+
+        /* Never wait for ffmpeg here: the idle hook runs in the UI thread and a
+         * slow (or container-throttled) ffmpeg would otherwise freeze msee. */
+        got_data = preview_read_stream_step (preview_video_read_fd, preview_video_frame_buf,
+                                             (size_t) preview_video_stream_frame_bytes,
+                                             &preview_video_frame_fill, &stream_ended);
+        if (got_data)
+            preview_video_last_data_time = now;
+
+        if (preview_video_frame_fill >= (size_t) preview_video_stream_frame_bytes
+            && preview_last_frame_time != 0
+            && (now - preview_last_frame_time) < (gint64) (1000000.0 / PREVIEW_VIDEO_FPS))
+        {
+            /* A whole frame is buffered but it is too early to display it.
+             * Keep it for the next idle pass. */
+        }
+        else if (preview_video_frame_fill >= (size_t) preview_video_stream_frame_bytes)
         {
             char size_arg[32];
             char *file_arg;
             char *argv[8];
 
-            preview_video_current_ts = (double) preview_video_stream_frames * PREVIEW_VIDEO_SPEED
-                / PREVIEW_VIDEO_FPS;
-            while (preview_video_duration > 0.0 && preview_video_current_ts >= preview_video_duration)
-                preview_video_current_ts -= preview_video_duration;
-            preview_video_stream_frames++;
+            preview_video_frame_fill = 0;
 
-            g_snprintf (size_arg, sizeof (size_arg), "%dx%d", preview_video_stream_w,
-                        preview_video_stream_h);
-            if (preview_video_frame_path != NULL)
-                file_arg = g_strdup_printf ("rgb:%s", preview_video_frame_path);
+            if (!preview_video_frame_write (preview_video_frame_buf,
+                                           preview_video_stream_frame_bytes))
+            {
+                stream_ended = TRUE;
+            }
             else
-                file_arg = g_strdup_printf ("rgb:/proc/self/fd/%d", preview_video_frame_fd);
-            argv[0] = "convert";
-            argv[1] = "-size";
-            argv[2] = size_arg;
-            argv[3] = "-depth";
-            argv[4] = "8";
-            argv[5] = file_arg;
-            argv[6] = "sixel:-";
-            argv[7] = NULL;
+            {
+                preview_video_current_ts = (double) preview_video_stream_frames * PREVIEW_VIDEO_SPEED
+                    / PREVIEW_VIDEO_FPS;
+                while (preview_video_duration > 0.0
+                       && preview_video_current_ts >= preview_video_duration)
+                    preview_video_current_ts -= preview_video_duration;
+                preview_video_stream_frames++;
 
-            MC_PTR_FREE (preview_cached_data);
-            preview_cached_data = preview_run_argv (argv);
-            preview_cached_kind = 1;
-            g_free (file_arg);
+                g_snprintf (size_arg, sizeof (size_arg), "%dx%d", preview_video_stream_w,
+                            preview_video_stream_h);
+                if (preview_video_frame_path != NULL)
+                    file_arg = g_strdup_printf ("rgb:%s", preview_video_frame_path);
+                else
+                    file_arg = g_strdup_printf ("rgb:/proc/self/fd/%d", preview_video_frame_fd);
+                argv[0] = "convert";
+                argv[1] = "-size";
+                argv[2] = size_arg;
+                argv[3] = "-depth";
+                argv[4] = "8";
+                argv[5] = file_arg;
+                argv[6] = "sixel:-";
+                argv[7] = NULL;
 
-            preview_last_frame_time = now;
-            mc_refresh ();
+                MC_PTR_FREE (preview_cached_data);
+                preview_cached_data = preview_run_argv (argv);
+                preview_cached_kind = 1;
+                g_free (file_arg);
+
+                preview_last_frame_time = now;
+                mc_refresh ();
+            }
         }
-        else if (!timed_out)
+
+        if (stream_ended
+            || (preview_video_last_data_time != 0
+                && now - preview_video_last_data_time > PREVIEW_VIDEO_STALL_US))
         {
-            // frame could not be read in time / stream failed: stop the preview animation
+            // stream failed or stopped producing frames: stop the animation
             preview_video_stream_failed = TRUE;
             preview_video_stream_stop ();
             preview_animating = FALSE;
         }
-        /* On frame read timeout we simply skip the frame and keep the animation
-         * alive; it will be retried on the next idle pass. */
     }
     else
     {
