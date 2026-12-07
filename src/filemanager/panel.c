@@ -3807,6 +3807,8 @@ static double preview_video_speed = 1.0;
 static double preview_video_frame_duration = 1.0 / 3.0;
 static double preview_video_bitrate = 0.0;
 static double preview_audio_bitrate = 0.0;
+static char preview_video_codec[32] = "";
+static char preview_audio_codec[32] = "";
 static int preview_hint_frames = 0;  /* frames left to show the hotkey hint */
 
 /* Measured rate of frames actually drawn in the preview pane. */
@@ -5165,9 +5167,10 @@ preview_generate (const char *path, int width, int height)
             char **lines;
             int i;
             const char *section = NULL;
+            char pending_codec[32] = "";
 
             g_snprintf (cmd, sizeof (cmd),
-                        "ffprobe -v error -show_entries format=duration:stream=codec_type,avg_frame_rate,bit_rate "
+                        "ffprobe -v error -show_entries format=duration:stream=codec_type,codec_name,avg_frame_rate,bit_rate "
                         "-of default=noprint_wrappers=1 %s 2>/dev/null",
                         quoted);
             metadata = preview_run_command (cmd);
@@ -5176,14 +5179,32 @@ preview_generate (const char *path, int width, int height)
             preview_video_frame_duration = 1.0 / PREVIEW_VIDEO_FPS;
             preview_video_bitrate = 0.0;
             preview_audio_bitrate = 0.0;
+            preview_video_codec[0] = '\0';
+            preview_audio_codec[0] = '\0';
 
             if (metadata != NULL)
             {
                 lines = g_strsplit (metadata, "\n", -1);
                 for (i = 0; lines[i] != NULL; i++)
                 {
-                    if (g_str_has_prefix (lines[i], "codec_type="))
+                    if (g_str_has_prefix (lines[i], "codec_name="))
+                        g_strlcpy (pending_codec, lines[i] + strlen ("codec_name="),
+                                   sizeof (pending_codec));
+                    else if (g_str_has_prefix (lines[i], "codec_type="))
+                    {
                         section = lines[i] + strlen ("codec_type=");
+                        /* ffprobe prints codec_name before codec_type */
+                        if (pending_codec[0] != '\0')
+                        {
+                            if (strcmp (section, "video") == 0)
+                                g_strlcpy (preview_video_codec, pending_codec,
+                                           sizeof (preview_video_codec));
+                            else if (strcmp (section, "audio") == 0)
+                                g_strlcpy (preview_audio_codec, pending_codec,
+                                           sizeof (preview_audio_codec));
+                            pending_codec[0] = '\0';
+                        }
+                    }
                     else if (g_str_has_prefix (lines[i], "duration="))
                         preview_video_duration =
                             g_ascii_strtod (lines[i] + strlen ("duration="), NULL);
@@ -5744,19 +5765,34 @@ preview_format_bitrate (double bps, char *buf, size_t size)
         g_snprintf (buf, size, "%.0fb/s", bps);
 }
 
-/* Build the info line shown above the progress bar: timestamp, source frame
- * number and playback state. */
+/* Append " field" to a left-aligned line if it still fits in width cells. */
 static void
-preview_video_info_line (double duration, double ts, char *info, size_t info_size)
+preview_append_field (char *info, size_t info_size, int width, int *len, const char *field)
+{
+    int field_len = (int) strlen (field);
+
+    if (*len + 1 + field_len > width)
+        return;
+    g_strlcat (info, " ", info_size);
+    g_strlcat (info, field, info_size);
+    *len += 1 + field_len;
+}
+
+/* Build the info line shown above the progress bar. It is left-aligned and
+ * filled in priority order: timestamp/frame first, then the frame rate and
+ * state, then bitrates and finally codecs, each only while it fits. */
+static void
+preview_video_info_line (double duration, double ts, int width, char *info, size_t info_size)
 {
     char timebuf[64];
     char framebuf[32];
     char statebuf[32];
-    char ratebuf[80] = "";
+    char fieldbuf[48];
     int total_sec = (int) duration;
     int cur_sec = (int) ts;
     int total_cs = (int) ((duration - (double) total_sec) * 100.0);
     int cur_cs = (int) ((ts - (double) cur_sec) * 100.0);
+    int len;
 
     /* Briefly show the playback hotkeys when a video starts. */
     if (preview_hint_frames > 0)
@@ -5775,6 +5811,11 @@ preview_video_info_line (double duration, double ts, char *info, size_t info_siz
     g_snprintf (framebuf, sizeof (framebuf), "f%06d",
                 (preview_video_frame_duration > 0.0)
                     ? (int) (ts / preview_video_frame_duration + 0.5) : 0);
+
+    g_snprintf (info, info_size, "%s %s", timebuf, framebuf);
+    len = (int) strlen (info);
+
+    /* playback state and measured frame rate */
     if (preview_video_paused)
         g_snprintf (statebuf, sizeof (statebuf), "PAUSE");
     else
@@ -5786,25 +5827,41 @@ preview_video_info_line (double duration, double ts, char *info, size_t info_siz
         g_snprintf (speedbuf, sizeof (speedbuf), " %0.1fx", preview_video_speed);
         g_strlcat (statebuf, speedbuf, sizeof (statebuf));
     }
+    preview_append_field (info, info_size, width, &len, statebuf);
 
+    /* bitrates */
     if (preview_video_bitrate > 0.0)
     {
         char bbuf[32];
 
         preview_format_bitrate (preview_video_bitrate, bbuf, sizeof (bbuf));
-        g_strlcat (ratebuf, " v", sizeof (ratebuf));
-        g_strlcat (ratebuf, bbuf, sizeof (ratebuf));
+        g_snprintf (fieldbuf, sizeof (fieldbuf), "v%s", bbuf);
+        preview_append_field (info, info_size, width, &len, fieldbuf);
     }
     if (preview_audio_bitrate > 0.0)
     {
         char bbuf[32];
 
         preview_format_bitrate (preview_audio_bitrate, bbuf, sizeof (bbuf));
-        g_strlcat (ratebuf, " a", sizeof (ratebuf));
-        g_strlcat (ratebuf, bbuf, sizeof (ratebuf));
+        g_snprintf (fieldbuf, sizeof (fieldbuf), "a%s", bbuf);
+        preview_append_field (info, info_size, width, &len, fieldbuf);
     }
 
-    g_snprintf (info, info_size, "%s %s %s%s", timebuf, framebuf, statebuf, ratebuf);
+    /* codecs last, and no lone audio codec without the video one */
+    if (preview_video_codec[0] != '\0')
+    {
+        int before = len;
+
+        g_snprintf (fieldbuf, sizeof (fieldbuf), "v:%s", preview_video_codec);
+        preview_append_field (info, info_size, width, &len, fieldbuf);
+        if (len == before)
+            return;
+    }
+    if (preview_audio_codec[0] != '\0')
+    {
+        g_snprintf (fieldbuf, sizeof (fieldbuf), "a:%s", preview_audio_codec);
+        preview_append_field (info, info_size, width, &len, fieldbuf);
+    }
 }
 
 static void
@@ -6193,7 +6250,7 @@ preview_render (void)
 
         if (preview_is_video (fe->fname->str) && terminal_supports_sixel ())
             preview_video_info_line (preview_video_duration, preview_video_current_ts,
-                                     infoline, sizeof (infoline));
+                                     width, infoline, sizeof (infoline));
         else
             infoline[0] = '\0';
         info_len = (int) strlen (infoline);
