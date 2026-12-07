@@ -200,6 +200,9 @@ void panel_init (void);
 void panel_deinit (void);
 
 void preview_render (void);
+void panel_detect_sixel_support (void);
+gboolean panel_sixel_is_supported (void);
+void panel_show_sixel_notice_if_needed (void);
 gboolean preview_is_animating (void);
 extern gboolean preview_enabled;
 void preview_toggle (void);

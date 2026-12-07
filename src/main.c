@@ -352,6 +352,10 @@ main (int argc, char *argv[])
     // We need this, since ncurses endwin () doesn't restore the signals
     save_stop_handler ();
 
+    /* Detect sixel support before ncurses/slang takes over the terminal.
+     * Sends a DA1 query and caches the result so it runs only once. */
+    panel_detect_sixel_support ();
+
     // Must be done before init_subshell, to set up the terminal size:
     // FIXME: Should be removed and LINES and COLS computed on subshell
     tty_init (!mc_args__nomouse, mc_global.tty.xterm_flag);

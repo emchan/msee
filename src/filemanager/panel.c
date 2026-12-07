@@ -38,7 +38,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 #include <unistd.h>
 #include <glib/gstdio.h>
 
@@ -3796,25 +3798,385 @@ static guchar *preview_video_frame_buf = NULL;
 static char *preview_video_frame_path = NULL;
 static char *preview_video_duration_path = NULL;
 
+static int sixel_supported_cache = -1;
+static char *sixel_support_reason = NULL;
+
+gboolean
+panel_sixel_is_supported (void)
+{
+    return sixel_supported_cache > 0;
+}
+
+static void
+sixel_set_reason (const char *reason)
+{
+    g_free (sixel_support_reason);
+    sixel_support_reason = g_strdup (reason);
+}
+
+static char *
+sixel_sanitize_response (const char *buf, size_t len)
+{
+    GString *s = g_string_new ("");
+    size_t i;
+
+    for (i = 0; i < len && s->len < 200; i++)
+    {
+        unsigned char c = (unsigned char) buf[i];
+
+        if (c == '\033')
+            g_string_append (s, "ESC");
+        else if (c == '\\')
+            g_string_append (s, "\\\\");
+        else if (c >= 32 && c < 127)
+            g_string_append_c (s, (char) c);
+        else
+            g_string_append_printf (s, "\\x%02X", c);
+    }
+
+    if (i < len)
+        g_string_append (s, "...");
+
+    return g_string_free (s, FALSE);
+}
+
+void
+panel_detect_sixel_support (void)
+{
+    const char *term;
+    const char *tmux;
+    const char *force;
+
+    if (sixel_supported_cache != -1)
+        return;
+
+    force = getenv ("MSEE_SIXEL");
+    if (force != NULL)
+    {
+        if (strcmp (force, "1") == 0 || g_ascii_strcasecmp (force, "yes") == 0
+            || g_ascii_strcasecmp (force, "on") == 0)
+        {
+            sixel_supported_cache = 1;
+            sixel_set_reason ("Forced on by MSEE_SIXEL environment variable");
+            return;
+        }
+        if (strcmp (force, "0") == 0 || g_ascii_strcasecmp (force, "no") == 0
+            || g_ascii_strcasecmp (force, "off") == 0)
+        {
+            sixel_supported_cache = 0;
+            sixel_set_reason ("Forced off by MSEE_SIXEL environment variable");
+            return;
+        }
+    }
+
+    term = getenv ("TERM");
+    tmux = getenv ("TMUX");
+
+    /* tmux/screen are unreliable for sixel passthrough */
+    if (tmux != NULL && tmux[0] != '\0')
+    {
+        sixel_supported_cache = 0;
+        sixel_set_reason ("TMUX environment variable is set (sixel passthrough in tmux/screen is unreliable)");
+        return;
+    }
+    if (term != NULL && (strstr (term, "screen") != NULL || strstr (term, "tmux") != NULL))
+    {
+        char buf[256];
+        g_snprintf (buf, sizeof (buf),
+                    "TERM='%s' indicates screen/tmux (sixel passthrough is unreliable)", term);
+        sixel_supported_cache = 0;
+        sixel_set_reason (buf);
+        return;
+    }
+
+    sixel_supported_cache = 0;
+    {
+        int tty_fd = open ("/dev/tty", O_RDWR | O_NOCTTY);
+
+        if (tty_fd < 0)
+        {
+            sixel_set_reason ("Could not open /dev/tty to query terminal capabilities (DA1)");
+        }
+        else
+        {
+            struct termios oldt;
+            struct termios raw;
+            gboolean have_tattr = (tcgetattr (tty_fd, &oldt) == 0);
+            ssize_t wr = -1;
+
+            if (have_tattr)
+            {
+                raw = oldt;
+                raw.c_lflag &= (tcflag_t) ~(ICANON | ECHO);
+                raw.c_cc[VMIN] = 0;
+                raw.c_cc[VTIME] = 0;
+                (void) tcsetattr (tty_fd, TCSANOW, &raw);
+            }
+
+            /* DA1 (Primary Device Attributes) query: ESC [ c */
+            wr = write (tty_fd, "\033[c", 3);
+            if (wr != 3)
+                wr = write (STDOUT_FILENO, "\033[c", 3);
+
+            if (wr != 3)
+            {
+                sixel_set_reason ("Could not send DA1 terminal capability query (ESC[c])");
+            }
+            else
+            {
+                char buf[256];
+                size_t len = 0;
+                int timeout_ms = 400;
+                gboolean got_response = FALSE;
+                gboolean saw_da1 = FALSE;
+                gboolean got_da1 = FALSE;
+
+                while (len < sizeof (buf) - 1 && timeout_ms > 0 && !got_da1)
+                {
+                    struct pollfd pfd;
+                    int pr;
+
+                    pfd.fd = tty_fd;
+                    pfd.events = POLLIN;
+                    pfd.revents = 0;
+
+                    pr = poll (&pfd, 1, 50);
+                    if (pr < 0)
+                    {
+                        if (errno == EINTR)
+                            continue;
+                        break;
+                    }
+                    if (pr == 0)
+                    {
+                        timeout_ms -= 50;
+                        continue;
+                    }
+
+                    if ((pfd.revents & POLLIN) != 0)
+                    {
+                        ssize_t n = read (tty_fd, buf + len, sizeof (buf) - 1 - len);
+
+                        if (n > 0)
+                        {
+                            const char *p;
+
+                            len += (size_t) n;
+                            buf[len] = '\0';
+                            got_response = TRUE;
+
+                            /* Look for a complete DA1 response: ESC [ ? ... c
+                             * (ignore other responses like secondary DA ESC [ > ... c). */
+                            for (p = buf; *p != '\0'; p++)
+                            {
+                                if (p[0] == '\033' && p[1] == '[' && p[2] == '?')
+                                {
+                                    const char *q = p + 3;
+
+                                    saw_da1 = TRUE;
+                                    while (*q != '\0' && *q != 'c')
+                                        q++;
+
+                                    if (*q == 'c')
+                                    {
+                                        got_da1 = TRUE;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        else if (n == 0)
+                            break;
+                        else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                            break;
+                    }
+                    else if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+                        break;
+
+                    timeout_ms -= 50;
+                    if (timeout_ms < 0)
+                        timeout_ms = 0;
+                }
+
+                buf[len] = '\0';
+
+                /* Parse DA1 response: ESC [ ? Ps1 ; Ps2 ; ... c
+                 * Sixel support is indicated by attribute 4. */
+                {
+                    const char *p = buf;
+
+                    saw_da1 = FALSE;
+                    while (*p != '\0')
+                    {
+                        if (*p == '\033' && p[1] == '[' && p[2] == '?')
+                        {
+                            const char *q = p + 3;
+                            gboolean complete = FALSE;
+
+                            while (*q != '\0')
+                            {
+                                if (*q == 'c')
+                                {
+                                    complete = TRUE;
+                                    break;
+                                }
+                                q++;
+                            }
+
+                            if (complete)
+                            {
+                                saw_da1 = TRUE;
+                                p += 3;
+                                while (*p != '\0' && *p != 'c')
+                                {
+                                    if (*p >= '0' && *p <= '9')
+                                    {
+                                        char *endp = NULL;
+                                        long v = strtol (p, &endp, 10);
+
+                                        if (v == 4)
+                                        {
+                                            sixel_supported_cache = 1;
+                                            break;
+                                        }
+                                        p = endp;
+                                    }
+                                    else
+                                        p++;
+                                }
+                                if (sixel_supported_cache == 1)
+                                    break;
+                            }
+                        }
+                        p++;
+                    }
+
+                    if (sixel_supported_cache != 1)
+                    {
+                        char *san = sixel_sanitize_response (buf, len);
+                        char msg[512];
+
+                        if (!got_response)
+                            g_snprintf (msg, sizeof (msg),
+                                        "No response to DA1 terminal capability query (ESC[c]); TERM=%s",
+                                        term != NULL ? term : "(unset)");
+                        else if (saw_da1)
+                            g_snprintf (msg, sizeof (msg),
+                                        "DA1 response did not advertise sixel support (missing attribute 4); response=%s",
+                                        san[0] != '\0' ? san : "(empty)");
+                        else
+                            g_snprintf (msg, sizeof (msg),
+                                        "Unexpected/no primary DA1 response while querying capabilities; response=%s",
+                                        san[0] != '\0' ? san : "(empty)");
+
+                        sixel_set_reason (msg);
+                        g_free (san);
+                    }
+                }
+            }
+
+            if (have_tattr)
+                (void) tcsetattr (tty_fd, TCSANOW, &oldt);
+
+            close (tty_fd);
+        }
+    }
+
+    /* Fallbacks for terminals that support sixel but may not answer DA1 as expected. */
+    if (sixel_supported_cache == 0)
+    {
+        const char *wt = getenv ("WT_SESSION");
+        const char *term_program = getenv ("TERM_PROGRAM");
+        const char *mlterm = getenv ("MLTERM");
+        const char *wezterm = getenv ("WEZTERM_EXECUTABLE");
+        const char *konsole = getenv ("KONSOLE_VERSION");
+        const char *domterm = getenv ("DOMTERM");
+        const char *iterm = getenv ("LC_TERMINAL");
+        const char *mintty = getenv ("MINTTY_SHORTCUT");
+
+        if ((wt != NULL && wt[0] != '\0')
+            || (mlterm != NULL && mlterm[0] != '\0')
+            || (wezterm != NULL && wezterm[0] != '\0')
+            || (domterm != NULL && domterm[0] != '\0')
+            || (konsole != NULL && konsole[0] != '\0')
+            || (mintty != NULL && mintty[0] != '\0')
+            || (iterm != NULL && g_ascii_strcasecmp (iterm, "iTerm2") == 0)
+            || (term_program != NULL
+                && (g_ascii_strcasecmp (term_program, "WezTerm") == 0
+                    || g_ascii_strcasecmp (term_program, "iTerm.app") == 0
+                    || g_ascii_strcasecmp (term_program, "mintty") == 0
+                    || g_ascii_strcasecmp (term_program, "rio") == 0
+                    || g_ascii_strcasecmp (term_program, "contour") == 0))
+            || (term != NULL
+                && (strstr (term, "mlterm") != NULL || strstr (term, "foot") != NULL
+                    || strstr (term, "wezterm") != NULL || strstr (term, "contour") != NULL
+                    || strstr (term, "yaft") != NULL || strstr (term, "sixel") != NULL
+                    || strstr (term, "mintty") != NULL || strstr (term, "rio") != NULL)))
+        {
+            sixel_supported_cache = 1;
+            g_free (sixel_support_reason);
+            sixel_support_reason = NULL;
+        }
+    }
+}
+
+static gboolean preview_has (const char *name);
+
+void
+panel_show_sixel_notice_if_needed (void)
+{
+    static gboolean shown = FALSE;
+    GString *msg;
+    gboolean missing = FALSE;
+
+    if (shown)
+        return;
+    shown = TRUE;
+
+    if (panel_sixel_is_supported ())
+        return;
+
+    msg = g_string_new ("");
+    g_string_append (msg, "Sixel graphics preview is not available.\n\nReason:\n- ");
+    g_string_append (msg, sixel_support_reason != NULL ? sixel_support_reason : "Unknown");
+
+    g_string_append (msg, "\n\nMissing preview tools:");
+    if (!preview_has ("ffmpeg"))
+    {
+        g_string_append (msg, "\n- ffmpeg (video thumbnails/animation)");
+        missing = TRUE;
+    }
+    if (!preview_has ("ffprobe"))
+    {
+        g_string_append (msg, "\n- ffprobe (media metadata)");
+        missing = TRUE;
+    }
+    if (!preview_has ("convert"))
+    {
+        g_string_append (msg, "\n- convert (ImageMagick, image/sixel rendering)");
+        missing = TRUE;
+    }
+    if (!preview_has ("chafa"))
+    {
+        g_string_append (msg, "\n- chafa (terminal image fallback/tooling)");
+        missing = TRUE;
+    }
+    if (!missing)
+        g_string_append (msg, "\n- (none detected)");
+
+    g_string_append (msg,
+                     "\n\nImage/video preview requires a sixel-capable terminal and the needed tools.");
+
+    message (D_NORMAL, _ ("Sixel support"), "%s", msg->str);
+    g_string_free (msg, TRUE);
+}
+
 static gboolean
 terminal_supports_sixel (void)
 {
-    const char *term = getenv ("TERM");
-    const char *wt = getenv ("WT_SESSION");
-    const char *tmux = getenv ("TMUX");
-
-    // tmux does not reliably support sixel graphics
-    if (tmux != NULL && tmux[0] != '\0')
-        return FALSE;
-    if (term != NULL && (strstr (term, "screen") != NULL || strstr (term, "tmux") != NULL))
-        return FALSE;
-
-    if (wt != NULL && wt[0] != '\0')
-        return TRUE;
-    if (term != NULL && (strstr (term, "sixel") != NULL || strstr (term, "mlterm") != NULL
-                         || strstr (term, "foot") != NULL))
-        return TRUE;
-    return FALSE;
+    if (sixel_supported_cache == -1)
+        panel_detect_sixel_support ();
+    return sixel_supported_cache > 0;
 }
 
 /* Pixel size of one terminal cell. Falls back to an 8x16 cell when the

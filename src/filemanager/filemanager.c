@@ -1462,6 +1462,8 @@ midnight_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *
         else
             widget_select (get_panel_widget (1));
 
+        panel_show_sixel_notice_if_needed ();
+
         if (auto_menu)
             midnight_execute_cmd (NULL, CK_UserMenu);
         return MSG_HANDLED;
