@@ -1979,6 +1979,14 @@ tty_get_event (struct Gpm_Event *event, gboolean redo_event, gboolean block)
                 time_out.tv_usec = 333333;
                 time_addr = &time_out;
             }
+            else if (preview_delay_pending ())
+            {
+                /* a preview is waiting for the selection to settle: poll so it
+                 * can be generated once the debounce delay has elapsed */
+                time_out.tv_sec = 0;
+                time_out.tv_usec = 100 * MC_USEC_PER_MSEC;
+                time_addr = &time_out;
+            }
         }
 
         if (!block || tty_got_winch ())
@@ -2003,7 +2011,7 @@ tty_get_event (struct Gpm_Event *event, gboolean redo_event, gboolean block)
                 return EV_MOUSE;
             if (!block || tty_got_winch ())
                 return EV_NONE;
-            if (preview_is_animating ())
+            if (preview_is_animating () || preview_delay_pending ())
             {
                 mc_refresh ();
                 return EV_NONE;

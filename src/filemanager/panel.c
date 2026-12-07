@@ -3777,6 +3777,13 @@ static int preview_cached_lines = 0;
 static int preview_cached_width = 0;
 static int preview_cached_height = 0;
 
+/* Debounce preview generation while the selection is moving fast (e.g. holding
+ * the down arrow): only regenerate once the selection has settled. */
+#define PREVIEW_SELECTION_DELAY_US (500 * 1000)
+
+static char *preview_pending_path = NULL;
+static gint64 preview_pending_time = 0;
+
 gboolean preview_enabled = TRUE;
 
 static gboolean preview_animating = FALSE;
@@ -5073,6 +5080,12 @@ preview_is_animating (void)
     return preview_animating;
 }
 
+gboolean
+preview_delay_pending (void)
+{
+    return preview_pending_path != NULL;
+}
+
 void
 preview_toggle (void)
 {
@@ -5197,6 +5210,13 @@ preview_video_caption (const char *fname, int width, double duration, double ts,
     *bar_offset = fname_used + time_len + 3;
 }
 
+static void
+preview_pending_clear (void)
+{
+    MC_PTR_FREE (preview_pending_path);
+    preview_pending_time = 0;
+}
+
 void
 preview_render (void)
 {
@@ -5212,10 +5232,14 @@ preview_render (void)
     int i;
 
     if (right_panel == NULL)
+    {
+        preview_pending_clear ();
         return;
+    }
 
     if (!preview_enabled)
     {
+        preview_pending_clear ();
         preview_video_stream_stop ();
         preview_animating = FALSE;
         preview_restore_panel ();
@@ -5226,11 +5250,15 @@ preview_render (void)
     source_panel = (left_panel != NULL) ? left_panel : right_panel;
     w = WIDGET (panel);
     if (!widget_get_state (w, WST_VISIBLE))
+    {
+        preview_pending_clear ();
         return;
+    }
 
     // Hide preview when the right pane is selected; restore when back on the left pane.
     if (widget_get_state (w, WST_FOCUSED))
     {
+        preview_pending_clear ();
         preview_video_stream_stop ();
         preview_animating = FALSE;
         preview_restore_panel ();
@@ -5240,12 +5268,14 @@ preview_render (void)
     fe = panel_current_entry (source_panel);
     if (fe == NULL)
     {
+        preview_pending_clear ();
         preview_restore_panel ();
         return;
     }
 
     if (!preview_is_supported (fe->fname->str))
     {
+        preview_pending_clear ();
         preview_video_stream_stop ();
         preview_animating = FALSE;
         preview_restore_panel ();
@@ -5260,6 +5290,7 @@ preview_render (void)
         height = w->rect.lines / 3 - 3;  // preview occupies the bottom third
         if (width < 10 || height < 1)
         {
+            preview_pending_clear ();
             preview_restore_panel ();
             return;
         }
@@ -5298,6 +5329,31 @@ preview_render (void)
     {
         gboolean new_selection = (preview_cached_path == NULL || strcmp (preview_cached_path, path) != 0
                                   || preview_cached_width != width || preview_cached_height != height);
+
+        if (new_selection && (preview_cached_path == NULL || strcmp (preview_cached_path, path) != 0))
+        {
+            /* The selection moved: wait for it to settle before generating a new
+             * preview, so scrolling through the list doesn't spawn a helper
+             * process for every file passed through. */
+            gint64 now = g_get_monotonic_time ();
+
+            if (preview_pending_path == NULL || strcmp (preview_pending_path, path) != 0)
+            {
+                preview_pending_clear ();
+                preview_pending_path = g_strdup (path);
+                preview_pending_time = now;
+            }
+
+            if (now - preview_pending_time < PREVIEW_SELECTION_DELAY_US)
+            {
+                vfs_path_free (vpath, TRUE);
+                g_free (path);
+                return;
+            }
+        }
+
+        preview_pending_clear ();
+
         if (new_selection)
             preview_generate (path, width, height);
 
