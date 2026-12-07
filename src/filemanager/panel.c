@@ -4138,43 +4138,7 @@ preview_generate (const char *path, int width, int height)
     {
         const char *missing = NULL;
 
-        if (preview_is_image (path))
-        {
-            if (terminal_supports_sixel ())
-            {
-                if (!preview_has ("convert"))
-                    missing = "convert";
-            }
-            else
-            {
-                if (!preview_has ("convert"))
-                    missing = "convert";
-                else if (!preview_has ("jp2a"))
-                    missing = "jp2a";
-            }
-        }
-        else if (preview_is_video (path))
-        {
-            if (terminal_supports_sixel ())
-            {
-                if (!preview_has ("ffprobe"))
-                    missing = "ffprobe";
-                else if (!preview_has ("ffmpeg"))
-                    missing = "ffmpeg";
-                else if (!preview_has ("convert"))
-                    missing = "convert";
-            }
-            else
-            {
-                if (!preview_has ("ffprobe"))
-                    missing = "ffprobe";
-                else if (!preview_has ("ffmpeg"))
-                    missing = "ffmpeg";
-                else if (!preview_has ("jp2a"))
-                    missing = "jp2a";
-            }
-        }
-        else if (preview_is_audio (path))
+        if (preview_is_audio (path))
         {
             if (!preview_has ("ffprobe"))
                 missing = "ffprobe";
@@ -4190,7 +4154,8 @@ preview_generate (const char *path, int width, int height)
                 missing = "pdftotext";
         }
 
-        if (missing != NULL)
+        /* For image/video, missing tools are handled by a textual warning/description. */
+        if (missing != NULL && !preview_is_image (path) && !preview_is_video (path))
         {
             char warn[256];
             g_snprintf (warn, sizeof (warn), "Missing helper app: %s", missing);
@@ -4202,38 +4167,85 @@ preview_generate (const char *path, int width, int height)
 
     if (preview_is_image (path))
     {
+        gboolean have_convert = preview_has ("convert");
+
         quoted = g_shell_quote (path);
-        if (terminal_supports_sixel ())
+        if (terminal_supports_sixel () && have_convert)
+        {
             g_snprintf (cmd, sizeof (cmd),
                         "convert %s -filter Lanczos -resize %dx%d -background black -gravity center -extent %dx%d sixel:- 2>/dev/null; "
                         "printf '\\033[?25h'",
                         quoted, px_w, px_h, px_w, px_h);
+            g_free (quoted);
+            preview_cached_data = preview_run_command (cmd);
+            if (preview_cached_data != NULL)
+                preview_cached_kind = 1;
+        }
         else
-            g_snprintf (cmd, sizeof (cmd), "convert %s PNG:- 2>/dev/null | jp2a --size=%dx%d - 2>/dev/null", quoted, width, height);
-        g_free (quoted);
-        preview_cached_data = preview_run_command (cmd);
-        if (preview_cached_data != NULL)
-            preview_cached_kind = terminal_supports_sixel() ? 1 : 2;
+        {
+            /* No sixel renderer available: show description + install hint. */
+            char *info = NULL;
+            struct stat st;
+            vfs_path_t *vstat;
+            int st_ok;
+            g_free (quoted);
+
+            if (have_convert)
+            {
+                char *q = g_shell_quote (path);
+                g_snprintf (cmd, sizeof (cmd),
+                            "identify -format '%%w x %%h' %s 2>/dev/null | head -n 1",
+                            q);
+                g_free (q);
+                info = preview_run_command (cmd);
+            }
+            vstat = vfs_path_from_str (path);
+            st_ok = (mc_stat (vstat, &st) == 0);
+            vfs_path_free (vstat, TRUE);
+            {
+                char *base = g_path_get_basename (path);
+                char *size_str = st_ok ? g_format_size ((guint64) st.st_size) : g_strdup ("unknown");
+                char desc[1024];
+                const char *reason = terminal_supports_sixel ()
+                    ? "Preview unavailable (missing ImageMagick)."
+                    : "Preview unavailable (terminal does not support sixel graphics).";
+                g_snprintf (desc, sizeof (desc),
+                            "Image: %s\nResolution: %s\nSize: %s\n\n%s\nInstall ImageMagick and use a sixel-capable terminal for image preview.",
+                            base,
+                            (info != NULL && *info != '\0') ? info : "unknown",
+                            size_str,
+                            reason);
+                g_free (base);
+                g_free (size_str);
+                preview_cached_data = g_strdup (desc);
+            }
+            g_free (info);
+            preview_cached_kind = 2;
+        }
     }
     else if (preview_is_video (path))
     {
+        gboolean have_ffprobe = preview_has ("ffprobe");
+        gboolean have_ffmpeg = preview_has ("ffmpeg");
+        gboolean have_convert = preview_has ("convert");
+
         quoted = g_shell_quote (path);
-        if (terminal_supports_sixel ())
+
+        if (have_ffprobe && g_strcmp0 (preview_video_duration_path, path) != 0)
         {
-            if (g_strcmp0 (preview_video_duration_path, path) != 0)
-            {
-                char *dur_str;
+            char *dur_str;
+            g_snprintf (cmd, sizeof (cmd),
+                        "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 %s 2>/dev/null",
+                        quoted);
+            dur_str = preview_run_command (cmd);
+            preview_video_duration = (dur_str != NULL) ? g_strtod (dur_str, NULL) : 0.0;
+            g_free (dur_str);
+            g_free (preview_video_duration_path);
+            preview_video_duration_path = g_strdup (path);
+        }
 
-                g_snprintf (cmd, sizeof (cmd),
-                            "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 %s 2>/dev/null",
-                            quoted);
-                dur_str = preview_run_command (cmd);
-                preview_video_duration = (dur_str != NULL) ? g_strtod (dur_str, NULL) : 0.0;
-                g_free (dur_str);
-                g_free (preview_video_duration_path);
-                preview_video_duration_path = g_strdup (path);
-            }
-
+        if (terminal_supports_sixel () && have_ffprobe && have_ffmpeg && have_convert)
+        {
             if (preview_video_duration > 0.0)
             {
                 // animation frames are produced from the persistent ffmpeg stream
@@ -4252,18 +4264,71 @@ preview_generate (const char *path, int width, int height)
                 if (preview_cached_data != NULL)
                     preview_cached_kind = 1;
             }
+            g_free (quoted);
         }
         else
         {
-            g_snprintf (cmd, sizeof (cmd),
-                        "ffmpeg -y -i %s -frames:v 1 -f image2pipe -vcodec png - 2>/dev/null | "
-                        "jp2a --size=%dx%d - 2>/dev/null",
-                        quoted, width, height);
-            preview_cached_data = preview_run_command (cmd);
-            if (preview_cached_data != NULL)
-                preview_cached_kind = terminal_supports_sixel() ? 1 : 2;
+            /* No sixel/renderer available: show description + install hint. */
+            char *meta = NULL;
+            struct stat st;
+            if (have_ffprobe)
+            {
+                g_snprintf (cmd, sizeof (cmd),
+                            "ffprobe -v error -show_entries format=duration,size:stream=width,height -of default=noprint_wrappers=1:nokey=0 %s 2>/dev/null | head -n 20",
+                            quoted);
+                meta = preview_run_command (cmd);
+            }
+            g_free (quoted);
+
+            {
+                char *base = g_path_get_basename (path);
+                char *size_str = NULL;
+                char desc[1024];
+                const char *res = "unknown";
+                char durbuf[64] = "unknown";
+                char resbuf[64] = {0};
+                vfs_path_t *vstat = vfs_path_from_str (path);
+
+                if (mc_stat (vstat, &st) == 0)
+                    size_str = g_format_size ((guint64) st.st_size);
+                vfs_path_free (vstat, TRUE);
+                if (preview_video_duration > 0.0)
+                {
+                    int total = (int) preview_video_duration;
+                    g_snprintf (durbuf, sizeof (durbuf), "%02d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60);
+                }
+                if (meta != NULL)
+                {
+                    /* try to extract width/height lines */
+                    char *wline = strstr (meta, "width=");
+                    char *hline = strstr (meta, "height=");
+                    if (wline && hline)
+                    {
+                        int vw = atoi (wline + 6);
+                        int vh = atoi (hline + 7);
+                        if (vw > 0 && vh > 0)
+                        {
+                            g_snprintf (resbuf, sizeof (resbuf), "%dx%d", vw, vh);
+                            res = resbuf;
+                        }
+                    }
+                }
+
+                {
+                    const char *reason = terminal_supports_sixel ()
+                        ? "Preview unavailable (missing ffmpeg/ImageMagick)."
+                        : "Preview unavailable (terminal does not support sixel graphics).";
+                    g_snprintf (desc, sizeof (desc),
+                                "Video: %s\nResolution: %s\nSize: %s\nLength: %s\n\n%s\nInstall ffmpeg and ImageMagick, and use a sixel-capable terminal for video preview.",
+                                base, res, size_str != NULL ? size_str : "unknown", durbuf, reason);
+                }
+                g_free (base);
+                g_free (size_str);
+                preview_cached_data = g_strdup (desc);
+                preview_cached_kind = 2;
+            }
+            g_free (meta);
         }
-        g_free (quoted);
     }
     else if (preview_is_audio (path))
     {
@@ -4668,7 +4733,8 @@ preview_render (void)
             preview_generate (path, width, height);
 
         if (preview_is_video (fe->fname->str) && terminal_supports_sixel ()
-            && preview_video_duration > 0.0)
+            && preview_video_duration > 0.0 && preview_cached_kind == 0
+            && preview_cached_data == NULL)
         {
             if (new_selection || (preview_video_stream == NULL && !preview_video_stream_failed))
             {

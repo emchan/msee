@@ -123,3 +123,10 @@ endif
 if USE_DIFF
 	rm -f $(DESTDIR)$(bindir)/$(binprefix)/mcdiff
 endif
+
+
+all-local:
+	$(LN_S) -fn src/msee $(top_builddir)/msee
+
+clean-local:
+	-rm -f $(top_builddir)/msee

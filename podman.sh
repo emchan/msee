@@ -25,6 +25,11 @@ exec podman run --rm -it \
     make -j"$(nproc)"
     make install
 
+    # Download test media for preview testing (into current folder /src)
+    curl -fsSL -o /src/test-image.jpg "https://picsum.photos/640/360.jpg"
+    curl -fsSL -o /src/test-video.mp4 "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4"
+    echo "Downloaded test media to /src (test-image.jpg, test-video.mp4)"
+
     # Install opencode
     curl -fsSL https://opencode.ai/install | bash
     export PATH="$HOME/.opencode/bin:$PATH"
@@ -32,5 +37,6 @@ exec podman run --rm -it \
 
     echo
     echo "msee built and installed. opencode installed."
+    echo "Test media: /src (test-image.jpg, test-video.mp4)"
     exec bash
   '
