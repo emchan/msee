@@ -50,6 +50,7 @@
 #include "lib/global.h"
 
 #include "lib/tty/tty.h"
+#include "lib/tty/mouse.h"  // Gpm_Event
 #include <slang.h>
 #include <math.h>
 #include "lib/tty/key.h"  // XCTRL and ALT macros
@@ -3821,6 +3822,7 @@ static double preview_fps_value = 0.0;
 #define PREVIEW_VIDEO_SPEED_MIN 0.5
 #define PREVIEW_VIDEO_BAR_MIN 12
 #define PREVIEW_VIDEO_HINT "Space:play [ ]:5% < >:frame +/-:speed Home/End r:rename"
+#define PREVIEW_VIDEO_HINT_CONVERT " c:convert"
 /* Give up on a stream that stops producing data for this long. */
 #define PREVIEW_VIDEO_STALL_US (5 * G_USEC_PER_SEC)
 
@@ -5643,6 +5645,340 @@ preview_video_seek (double ts)
     mc_refresh ();
 }
 
+/* --------------------------------------------------------------------------------------------- */
+/*** ffmpeg conversion of the previewed video ****************************************************/
+
+#define PREVIEW_CONVERT_VIDEO_RATE "300k"
+#define PREVIEW_CONVERT_AUDIO_RATE "50k"
+
+typedef struct
+{
+    WDialog *dlg;
+    WLabel *label;
+    pid_t pid;
+    int out_fd;
+    int err_fd;
+    GString *outbuf;
+    GString *errbuf;
+    gboolean out_eof;
+    gboolean err_eof;
+    gboolean finished;
+    gboolean cancelled;
+    int exit_status;
+    char *out_path;
+    char *in_name;
+    double duration;
+    double out_time;
+    double speed;
+} preview_convert_t;
+
+static void
+preview_convert_read (preview_convert_t * cv, int fd, GString * buf, gboolean * eof)
+{
+    char tmp[4096];
+    ssize_t n;
+
+    if (fd < 0 || *eof)
+        return;
+
+    while ((n = read (fd, tmp, sizeof (tmp))) != 0)
+    {
+        if (n < 0)
+        {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            if (errno == EINTR)
+                continue;
+            *eof = TRUE;
+            break;
+        }
+        g_string_append_len (buf, tmp, n);
+    }
+
+    if (n == 0)
+        *eof = TRUE;
+}
+
+/* Parse ffmpeg's -progress stream (key=value lines). */
+static void
+preview_convert_parse (preview_convert_t * cv)
+{
+    char *nl;
+
+    while ((nl = strchr (cv->outbuf->str, '\n')) != NULL)
+    {
+        gsize line_len = (gsize) (nl - cv->outbuf->str);
+
+        *nl = '\0';
+        if (g_str_has_prefix (cv->outbuf->str, "out_time="))
+        {
+            int h = 0;
+            int m = 0;
+            double s = 0.0;
+
+            if (sscanf (cv->outbuf->str + strlen ("out_time="), "%d:%d:%lf", &h, &m, &s) == 3)
+                cv->out_time = h * 3600.0 + m * 60.0 + s;
+        }
+        else if (g_str_has_prefix (cv->outbuf->str, "speed="))
+            cv->speed = g_strtod (cv->outbuf->str + strlen ("speed="), NULL);
+
+        g_string_erase (cv->outbuf, 0, line_len + 1);
+    }
+}
+
+static void
+preview_convert_update (preview_convert_t * cv)
+{
+    char text[1024];
+    char pctbuf[32] = "--";
+    char etabuf[32] = "--:--";
+    const char *out_name;
+
+    if (cv->duration > 0.0)
+    {
+        double pct = cv->out_time / cv->duration * 100.0;
+
+        if (pct > 99.9)
+            pct = 99.9;
+        g_snprintf (pctbuf, sizeof (pctbuf), "%.1f%%", pct);
+
+        if (cv->speed > 0.01)
+        {
+            double eta = (cv->duration - cv->out_time) / cv->speed;
+
+            if (eta < 0.0)
+                eta = 0.0;
+            g_snprintf (etabuf, sizeof (etabuf), "%02d:%02d", (int) (eta / 60), (int) eta % 60);
+        }
+    }
+
+    out_name = strrchr (cv->out_path, PATH_SEP);
+    out_name = (out_name != NULL) ? out_name + 1 : cv->out_path;
+
+    g_snprintf (text, sizeof (text),
+                _ ("Converting %s\n\n"
+                   "ffmpeg -b:v " PREVIEW_CONVERT_VIDEO_RATE " -b:a " PREVIEW_CONVERT_AUDIO_RATE
+                   "\n-> %s\n\n"
+                   "Progress: %s\n"
+                   "ETA:      %s\n"
+                   "Speed:    %.1fx"),
+                cv->in_name, out_name, pctbuf, etabuf, cv->speed);
+
+    label_set_text (cv->label, text);
+    widget_draw (WIDGET (cv->dlg));
+    tty_refresh ();
+}
+
+static void
+preview_convert_finish (preview_convert_t * cv)
+{
+    char text[1024];
+
+    cv->finished = TRUE;
+
+    if (cv->cancelled)
+        g_snprintf (text, sizeof (text), _ ("Conversion cancelled."));
+    else if (cv->exit_status == 0)
+        g_snprintf (text, sizeof (text), _ ("Done: %s"), cv->out_path);
+    else
+        g_snprintf (text, sizeof (text), _ ("ffmpeg failed (status %d)\n%.400s"),
+                    cv->exit_status, cv->errbuf->str);
+
+    label_set_text (cv->label, text);
+    widget_draw (WIDGET (cv->dlg));
+    tty_refresh ();
+}
+
+static void
+preview_convert_run (preview_convert_t * cv)
+{
+    dlg_init (cv->dlg);
+
+    while (!cv->finished)
+    {
+        gboolean exited = FALSE;
+        struct pollfd pfd;
+        Gpm_Event event;
+        int c;
+
+        preview_convert_read (cv, cv->out_fd, cv->outbuf, &cv->out_eof);
+        preview_convert_read (cv, cv->err_fd, cv->errbuf, &cv->err_eof);
+        preview_convert_parse (cv);
+
+        if (cv->pid > 0)
+        {
+            int status = 0;
+
+            if (waitpid (cv->pid, &status, WNOHANG) == cv->pid)
+            {
+                cv->exit_status = WIFEXITED (status) ? WEXITSTATUS (status) : -1;
+                cv->pid = -1;
+            }
+        }
+        if (cv->pid <= 0)
+            exited = TRUE;
+
+        if (exited && cv->out_eof)
+        {
+            preview_convert_finish (cv);
+            break;
+        }
+
+        preview_convert_update (cv);
+
+        pfd.fd = cv->out_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        (void) poll (&pfd, 1, 100);
+
+        event.x = -1;
+        c = tty_get_event (&event, FALSE, FALSE);
+        if (c != EV_NONE)
+        {
+            cv->dlg->ret_value = 0;
+            dlg_process_event (cv->dlg, c, &event);
+            if (cv->dlg->ret_value == B_CANCEL || widget_get_state (WIDGET (cv->dlg), WST_CLOSED))
+                cv->cancelled = TRUE;
+
+            if (cv->cancelled)
+            {
+                if (cv->pid > 0)
+                {
+                    kill (cv->pid, SIGTERM);
+                    waitpid (cv->pid, NULL, 0);
+                    cv->pid = -1;
+                }
+                preview_convert_finish (cv);
+            }
+        }
+    }
+
+    dlg_run_done (cv->dlg);
+    widget_destroy (WIDGET (cv->dlg));
+}
+
+/* Convert the previewed video with ffmpeg, showing progress and ETA. */
+static void
+preview_convert_video (void)
+{
+    WPanel *panel = (left_panel != NULL) ? left_panel : right_panel;
+    const file_entry_t *fe;
+    char *path;
+    char *dir;
+    char *base;
+    char *dot;
+    char *out_path;
+    char *quoted_in;
+    char *quoted_out;
+    char *cmd = NULL;
+    int outpipe[2] = { -1, -1 };
+    int errpipe[2] = { -1, -1 };
+    pid_t pid;
+    preview_convert_t *cv;
+
+    fe = panel_current_entry (panel);
+    if (fe == NULL || preview_cached_path == NULL || preview_video_duration <= 0.0)
+        return;
+
+    path = g_strdup (preview_cached_path);
+    dir = g_path_get_dirname (path);
+    base = g_path_get_basename (path);
+    dot = strrchr (base, '.');
+    if (dot != NULL && dot != base)
+        *dot = '\0';
+    out_path = g_strdup_printf ("%s%c%s.v%sa%s.mp4", dir, PATH_SEP, base,
+                               PREVIEW_CONVERT_VIDEO_RATE, PREVIEW_CONVERT_AUDIO_RATE);
+
+    quoted_in = g_shell_quote (path);
+    quoted_out = g_shell_quote (out_path);
+    cmd = g_strdup_printf ("ffmpeg -y -nostdin -loglevel error -i %s -b:v %s -b:a %s"
+                           " -progress pipe:1 -nostats %s",
+                           quoted_in, PREVIEW_CONVERT_VIDEO_RATE, PREVIEW_CONVERT_AUDIO_RATE,
+                           quoted_out);
+    g_free (quoted_in);
+    g_free (quoted_out);
+
+    if (pipe (outpipe) != 0)
+        goto cleanup;
+    if (pipe (errpipe) != 0)
+        goto cleanup;
+
+    pid = fork ();
+    if (pid < 0)
+        goto cleanup;
+
+    if (pid == 0)
+    {
+        close (outpipe[0]);
+        close (errpipe[0]);
+        dup2 (outpipe[1], STDOUT_FILENO);
+        dup2 (errpipe[1], STDERR_FILENO);
+        if (outpipe[1] != STDOUT_FILENO)
+            close (outpipe[1]);
+        if (errpipe[1] != STDERR_FILENO)
+            close (errpipe[1]);
+        execl ("/bin/sh", "sh", "-c", cmd, (char *) NULL);
+        _exit (127);
+    }
+
+    close (outpipe[1]);
+    outpipe[1] = -1;
+    close (errpipe[1]);
+    errpipe[1] = -1;
+    fcntl (outpipe[0], F_SETFL, fcntl (outpipe[0], F_GETFL) | O_NONBLOCK);
+    fcntl (errpipe[0], F_SETFL, fcntl (errpipe[0], F_GETFL) | O_NONBLOCK);
+
+    cv = g_new0 (preview_convert_t, 1);
+    cv->pid = pid;
+    cv->out_fd = outpipe[0];
+    cv->err_fd = errpipe[0];
+    outpipe[0] = -1;
+    errpipe[0] = -1;
+    cv->outbuf = g_string_new ("");
+    cv->errbuf = g_string_new ("");
+    cv->out_path = g_strdup (out_path);
+    cv->in_name = g_strdup (fe->fname->str);
+    cv->duration = preview_video_duration;
+
+    cv->dlg = dlg_create (TRUE, 0, 0, 13, MIN (COLS - 2, 76), WPOS_CENTER | WPOS_TRYUP, FALSE,
+                         dialog_colors, NULL, NULL, "[Convert]", _ ("Converting video"));
+    cv->label = label_new (2, 3, "");
+    group_add_widget (GROUP (cv->dlg), cv->label);
+    group_add_widget (GROUP (cv->dlg),
+                      button_new (10, (WIDGET (cv->dlg)->rect.cols - 10) / 2, B_CANCEL,
+                                  NORMAL_BUTTON, _ ("&Cancel"), NULL));
+
+    preview_video_paused = TRUE;
+    preview_convert_run (cv);
+    preview_video_paused = FALSE;
+
+    if (cv->cancelled)
+        g_unlink (out_path);
+    else if (cv->exit_status == 0)
+        update_panels (UP_RELOAD, UP_KEEPSEL);
+
+    g_string_free (cv->outbuf, TRUE);
+    g_string_free (cv->errbuf, TRUE);
+    g_free (cv->out_path);
+    g_free (cv->in_name);
+    g_free (cv);
+
+  cleanup:
+    if (outpipe[0] >= 0)
+        close (outpipe[0]);
+    if (outpipe[1] >= 0)
+        close (outpipe[1]);
+    if (errpipe[0] >= 0)
+        close (errpipe[0]);
+    if (errpipe[1] >= 0)
+        close (errpipe[1]);
+    g_free (path);
+    g_free (dir);
+    g_free (base);
+    g_free (out_path);
+    g_free (cmd);
+}
+
 /* Handle playback hotkeys while a video preview is active. Returns TRUE when
  * the key was consumed. */
 gboolean
@@ -5709,6 +6045,10 @@ preview_video_key (int key)
         }
         return TRUE;
     }
+
+    case 'c':
+        preview_convert_video ();
+        return TRUE;
 
     case KEY_END:
     {
@@ -5813,7 +6153,12 @@ preview_video_info_line (double duration, double ts, int width, char *info, size
     /* Briefly show the playback hotkeys when a video starts. */
     if (preview_hint_frames > 0)
     {
+        int hint_len = (int) strlen (PREVIEW_VIDEO_HINT);
+
         g_snprintf (info, info_size, "%s", PREVIEW_VIDEO_HINT);
+        /* the conversion key is only listed when there is room for it */
+        if (hint_len + (int) strlen (PREVIEW_VIDEO_HINT_CONVERT) <= width)
+            g_strlcat (info, PREVIEW_VIDEO_HINT_CONVERT, info_size);
         return;
     }
 
