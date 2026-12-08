@@ -6495,6 +6495,14 @@ preview_fullscreen_bar (void)
     return preview_fs_bar;
 }
 
+/* Temporarily suppress drawing the preview pane (e.g. while the text viewer
+ * is open on top of the panels). */
+void
+preview_set_hidden (gboolean hidden)
+{
+    preview_hidden = hidden;
+}
+
 void
 preview_toggle (void)
 {

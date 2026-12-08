@@ -148,10 +148,15 @@ do_view_cmd (WPanel *panel, gboolean plain_view)
         vfs_path_t *filename_vpath;
 
         filename_vpath = vfs_path_from_str (fe->fname->str);
-        /* A video that is already being previewed is shown fullscreen by the
-         * preview instead of the text viewer. */
+        /* A video or image that is already being previewed is shown fullscreen
+         * by the preview instead of the text viewer. */
         if (!(use_internal_view && preview_fullscreen_view (panel)))
+        {
+            /* Don't let the preview pane draw over the viewer. */
+            preview_set_hidden (TRUE);
             view_file (filename_vpath, plain_view, use_internal_view);
+            preview_set_hidden (FALSE);
+        }
         vfs_path_free (filename_vpath, TRUE);
     }
 

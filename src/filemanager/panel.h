@@ -211,6 +211,7 @@ gint64 preview_video_timeout_us (void);
 gboolean preview_video_key (int key);
 gboolean preview_key (int key);
 gboolean preview_fullscreen_view (WPanel *panel);
+void preview_set_hidden (gboolean hidden);
 extern gboolean preview_enabled;
 void preview_toggle (void);
 
