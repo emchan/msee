@@ -6500,6 +6500,13 @@ preview_fullscreen_bar (void)
 void
 preview_set_hidden (gboolean hidden)
 {
+    if (preview_hidden && !hidden)
+    {
+        /* The screen was overwritten while the preview was hidden (e.g. by
+         * the internal viewer), so force the next render to redraw it. */
+        preview_drawn_generation = (guint) -1;
+        preview_overlay_active = FALSE;
+    }
     preview_hidden = hidden;
 }
 
