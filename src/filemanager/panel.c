@@ -3755,7 +3755,7 @@ panel_key (WPanel *panel, int key)
     }
 
     /* Playback hotkeys take precedence while a video preview is playing. */
-    if (preview_video_key (key))
+    if (preview_key (key))
         return MSG_HANDLED;
 
     command = widget_lookup_key (WIDGET (panel), key);
@@ -6298,13 +6298,16 @@ static void preview_video_caption (const char *fname, int width, double duration
 static void
 preview_fullscreen_help (void)
 {
-    message (D_NORMAL, _ ("Fullscreen preview"),
-             _ ("Space: play/pause\n"
-                "[ ]: seek 5%\n"
-                "Left/Right: step one frame\n"
-                "+/-: change speed\n"
-                "Home/End: start/end\n"
-                "f/F10/Esc: exit"));
+    if (preview_animating)
+        message (D_NORMAL, _ ("Fullscreen preview"),
+                 _ ("Space: play/pause\n"
+                    "[ ]: seek 5%\n"
+                    "Left/Right: step one frame\n"
+                    "+/-: change speed\n"
+                    "Home/End: start/end\n"
+                    "f/F10/Esc: exit"));
+    else
+        message (D_NORMAL, _ ("Fullscreen preview"), _ ("f/F10/Esc: exit"));
 }
 
 static void
@@ -6419,8 +6422,28 @@ preview_fullscreen_enter (void)
     repaint_screen ();
 }
 
-/* Used by the view command: show the fullscreen video preview instead of the
- * text viewer when the file being viewed is the previewed video. */
+/* Key handling for the preview pane: f enters fullscreen for the previewed
+ * image/video, video playback keys are handled while a video is active. */
+gboolean
+preview_key (int key)
+{
+    if (key == 'f' && !preview_fullscreen && preview_cached_kind == 1
+        && preview_cached_data != NULL)
+    {
+        WPanel *panel = (left_panel != NULL) ? left_panel : right_panel;
+
+        if (panel != NULL)
+        {
+            view_cmd (panel);
+            return TRUE;
+        }
+    }
+
+    return preview_video_key (key);
+}
+
+/* Used by the view command: show the fullscreen preview instead of the text
+ * viewer when the file being viewed is the previewed image or video. */
 gboolean
 preview_fullscreen_view (WPanel *panel)
 {
@@ -6433,7 +6456,8 @@ preview_fullscreen_view (WPanel *panel)
         return FALSE;
 
     fe = panel_current_entry (panel);
-    if (fe == NULL || !preview_is_video (fe->fname->str))
+    if (fe == NULL
+        || !(preview_is_video (fe->fname->str) || preview_is_image (fe->fname->str)))
         return FALSE;
 
     vpath = vfs_path_append_new (panel->cwd_vpath, fe->fname->str, (char *) NULL);
