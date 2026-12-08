@@ -6506,6 +6506,9 @@ preview_set_hidden (gboolean hidden)
          * the internal viewer), so force the next render to redraw it. */
         preview_drawn_generation = (guint) -1;
         preview_overlay_active = FALSE;
+        /* The viewer left the terminal out of sync with S-Lang's virtual
+         * screen; force every line to be re-emitted. */
+        SLsmg_touch_lines (0, (unsigned int) LINES);
     }
     preview_hidden = hidden;
 }

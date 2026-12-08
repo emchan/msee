@@ -161,7 +161,6 @@ do_view_cmd (WPanel *panel, gboolean plain_view)
     }
 
     repaint_screen ();
-    preview_render ();
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -653,7 +652,6 @@ view_file_cmd (const WPanel *panel)
     preview_set_hidden (FALSE);
     vfs_path_free (vpath, TRUE);
     repaint_screen ();
-    preview_render ();
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -696,7 +694,6 @@ view_filtered_cmd (const WPanel *panel)
         preview_set_hidden (FALSE);
         g_free (command);
         repaint_screen ();
-        preview_render ();
         dialog_switch_process_pending ();
     }
 }
