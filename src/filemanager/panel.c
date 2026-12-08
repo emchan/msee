@@ -3799,6 +3799,7 @@ gboolean preview_enabled = TRUE;
 
 static gboolean preview_animating = FALSE;
 static gboolean preview_overlay_active = FALSE;
+static gboolean preview_hidden = FALSE;  /* temporarily suppressed (e.g. modal dialogs) */
 static gboolean preview_video_paused = FALSE;
 static int preview_video_step = 0;  /* frames still allowed while paused (after a seek) */
 static gint64 preview_last_frame_time = 0;
@@ -5648,6 +5649,8 @@ preview_video_seek (double ts)
 /* --------------------------------------------------------------------------------------------- */
 /*** ffmpeg conversion of the previewed video ****************************************************/
 
+static void preview_restore_panel (void);
+
 #define PREVIEW_CONVERT_VIDEO_RATE "300k"
 #define PREVIEW_CONVERT_AUDIO_RATE "50k"
 
@@ -5667,6 +5670,8 @@ typedef struct
     int exit_status;
     char *out_path;
     char *in_name;
+    char *video_rate;
+    char *audio_rate;
     double duration;
     double out_time;
     double speed;
@@ -5757,12 +5762,12 @@ preview_convert_update (preview_convert_t * cv)
 
     g_snprintf (text, sizeof (text),
                 _ ("Converting %s\n\n"
-                   "ffmpeg -b:v " PREVIEW_CONVERT_VIDEO_RATE " -b:a " PREVIEW_CONVERT_AUDIO_RATE
-                   "\n-> %s\n\n"
+                   "ffmpeg -b:v %s -b:a %s\n-> %s\n\n"
                    "Progress: %s\n"
                    "ETA:      %s\n"
                    "Speed:    %.1fx"),
-                cv->in_name, out_name, pctbuf, etabuf, cv->speed);
+                cv->in_name, cv->video_rate, cv->audio_rate, out_name, pctbuf, etabuf,
+                cv->speed);
 
     label_set_text (cv->label, text);
     widget_draw (WIDGET (cv->dlg));
@@ -5857,17 +5862,180 @@ preview_convert_run (preview_convert_t * cv)
     widget_destroy (WIDGET (cv->dlg));
 }
 
-/* Convert the previewed video with ffmpeg, showing progress and ETA. */
+static void preview_convert_run_ffmpeg (const char *out_path, const char *video_rate,
+                                        const char *audio_rate);
+
+typedef struct
+{
+    unsigned long name_id;
+    unsigned long video_id;
+    unsigned long audio_id;
+    unsigned long custom_video_id;
+    unsigned long custom_audio_id;
+    const char *const *video_presets;
+    const char *const *audio_presets;
+    const char *base;
+    char *last_suggestion;
+} preview_convert_options_t;
+
+static preview_convert_options_t preview_convert_options;
+
+/* Keep the suggested output name in sync with the selected bitrates, unless
+ * the user has edited it. */
+static cb_ret_t
+preview_convert_options_cb (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *data)
+{
+    preview_convert_options_t *st = &preview_convert_options;
+
+    if (msg == MSG_NOTIFY && sender != NULL
+        && (sender->id == st->video_id || sender->id == st->audio_id))
+    {
+        WRadio *vr = RADIO (widget_find_by_id (w, st->video_id));
+        WRadio *ar = RADIO (widget_find_by_id (w, st->audio_id));
+        WInput *name = INPUT (widget_find_by_id (w, st->name_id));
+        WInput *cv = INPUT (widget_find_by_id (w, st->custom_video_id));
+        WInput *ca = INPUT (widget_find_by_id (w, st->custom_audio_id));
+
+        if (vr != NULL && ar != NULL && name != NULL)
+        {
+            const char *v = (vr->sel == 3 && cv != NULL && *input_get_ctext (cv) != '\0')
+                ? input_get_ctext (cv) : st->video_presets[MIN (vr->sel, 2)];
+            const char *a = (ar->sel == 3 && ca != NULL && *input_get_ctext (ca) != '\0')
+                ? input_get_ctext (ca) : st->audio_presets[MIN (ar->sel, 2)];
+
+            if (g_strcmp0 (input_get_ctext (name), st->last_suggestion) == 0)
+            {
+                char *suggestion = g_strdup_printf ("%s.v%sa%s.mp4", st->base, v, a);
+
+                input_assign_text (name, suggestion);
+                g_free (st->last_suggestion);
+                st->last_suggestion = suggestion;
+            }
+        }
+        return MSG_HANDLED;
+    }
+
+    return dlg_default_callback (w, sender, msg, parm, data);
+}
+
+/* Ask for the bitrates and output name, then convert the previewed video. */
 static void
 preview_convert_video (void)
 {
     WPanel *panel = (left_panel != NULL) ? left_panel : right_panel;
-    const file_entry_t *fe;
+    const file_entry_t *fe = panel_current_entry (panel);
+    const char *video_presets[] = { "300k", "500k", "1000k", _ ("custom") };
+    const char *audio_presets[] = { "50k", "64k", "128k", _ ("custom") };
+    preview_convert_options_t *st = &preview_convert_options;
     char *path;
     char *dir;
     char *base;
     char *dot;
-    char *out_path;
+    char *out_name = NULL;
+    char *custom_video = NULL;
+    char *custom_audio = NULL;
+    int video_sel = 0;
+    int audio_sel = 0;
+    int val;
+
+    if (fe == NULL || preview_cached_path == NULL || preview_video_duration <= 0.0)
+        return;
+
+    path = g_strdup (preview_cached_path);
+    dir = g_path_get_dirname (path);
+    base = g_path_get_basename (path);
+    dot = strrchr (base, '.');
+    if (dot != NULL && dot != base)
+        *dot = '\0';
+
+    memset (st, 0, sizeof (*st));
+    st->video_presets = video_presets;
+    st->audio_presets = audio_presets;
+    st->base = base;
+    st->last_suggestion = g_strdup_printf ("%s.v%sa%s.mp4", base, PREVIEW_CONVERT_VIDEO_RATE,
+                                          PREVIEW_CONVERT_AUDIO_RATE);
+
+    {
+        quick_widget_t quick_widgets[] = {
+            // clang-format off
+            QUICK_LABELED_INPUT (_ ("Output file:"), input_label_above, st->last_suggestion,
+                                 "convert-out", &out_name, &st->name_id, FALSE, FALSE,
+                                 INPUT_COMPLETE_FILENAMES),
+            QUICK_SEPARATOR (FALSE),
+            QUICK_START_COLUMNS,
+                QUICK_RADIO (4, video_presets, &video_sel, &st->video_id),
+            QUICK_NEXT_COLUMN,
+                QUICK_RADIO (4, audio_presets, &audio_sel, &st->audio_id),
+            QUICK_STOP_COLUMNS,
+            QUICK_START_COLUMNS,
+                QUICK_LABELED_INPUT (_ ("Custom video:"), input_label_above,
+                                     PREVIEW_CONVERT_VIDEO_RATE, "convert-vrate", &custom_video,
+                                     &st->custom_video_id, FALSE, FALSE, INPUT_COMPLETE_NONE),
+            QUICK_NEXT_COLUMN,
+                QUICK_LABELED_INPUT (_ ("Custom audio:"), input_label_above,
+                                     PREVIEW_CONVERT_AUDIO_RATE, "convert-arate", &custom_audio,
+                                     &st->custom_audio_id, FALSE, FALSE, INPUT_COMPLETE_NONE),
+            QUICK_STOP_COLUMNS,
+            QUICK_BUTTONS_OK_CANCEL,
+            // clang-format on
+        };
+        quick_dialog_t qdlg = {
+            .rect = { -1, -1, 0, 76 },
+            .title = _ ("Convert video"),
+            .help = "[Convert]",
+            .widgets = quick_widgets,
+            .callback = preview_convert_options_cb,
+            .mouse_callback = NULL,
+        };
+
+        /* Hide the preview pane while the conversion dialogs are up. */
+        preview_hidden = TRUE;
+        preview_video_paused = TRUE;
+        val = quick_dialog (&qdlg);
+    }
+
+    if (val == B_ENTER)
+    {
+        const char *video_rate = (video_sel == 3 && custom_video != NULL && *custom_video != '\0')
+            ? custom_video : video_presets[MIN (video_sel, 2)];
+        const char *audio_rate = (audio_sel == 3 && custom_audio != NULL && *custom_audio != '\0')
+            ? custom_audio : audio_presets[MIN (audio_sel, 2)];
+        char *out_path;
+
+        /* Final sync in case a rate changed without a notify. */
+        if (g_strcmp0 (out_name, st->last_suggestion) == 0)
+        {
+            g_free (out_name);
+            out_name = g_strdup_printf ("%s.v%sa%s.mp4", base, video_rate, audio_rate);
+        }
+
+        out_path = g_path_is_absolute (out_name) ? g_strdup (out_name)
+                                                : g_build_filename (dir, out_name, NULL);
+        preview_convert_run_ffmpeg (out_path, video_rate, audio_rate);
+        g_free (out_path);
+    }
+
+    preview_video_paused = FALSE;
+    preview_hidden = FALSE;
+    mc_refresh ();
+
+    g_free (path);
+    g_free (dir);
+    g_free (base);
+    g_free (st->last_suggestion);
+    g_free (out_name);
+    g_free (custom_video);
+    g_free (custom_audio);
+}
+
+/* Run ffmpeg on the previewed video, showing progress and ETA. */
+static void
+preview_convert_run_ffmpeg (const char *out_path, const char *video_rate,
+                            const char *audio_rate)
+{
+    WPanel *panel = (left_panel != NULL) ? left_panel : right_panel;
+    const file_entry_t *fe;
+    char *path;
     char *quoted_in;
     char *quoted_out;
     char *cmd = NULL;
@@ -5881,20 +6049,12 @@ preview_convert_video (void)
         return;
 
     path = g_strdup (preview_cached_path);
-    dir = g_path_get_dirname (path);
-    base = g_path_get_basename (path);
-    dot = strrchr (base, '.');
-    if (dot != NULL && dot != base)
-        *dot = '\0';
-    out_path = g_strdup_printf ("%s%c%s.v%sa%s.mp4", dir, PATH_SEP, base,
-                               PREVIEW_CONVERT_VIDEO_RATE, PREVIEW_CONVERT_AUDIO_RATE);
 
     quoted_in = g_shell_quote (path);
     quoted_out = g_shell_quote (out_path);
     cmd = g_strdup_printf ("ffmpeg -y -nostdin -loglevel error -i %s -b:v %s -b:a %s"
                            " -progress pipe:1 -nostats %s",
-                           quoted_in, PREVIEW_CONVERT_VIDEO_RATE, PREVIEW_CONVERT_AUDIO_RATE,
-                           quoted_out);
+                           quoted_in, video_rate, audio_rate, quoted_out);
     g_free (quoted_in);
     g_free (quoted_out);
 
@@ -5938,6 +6098,8 @@ preview_convert_video (void)
     cv->errbuf = g_string_new ("");
     cv->out_path = g_strdup (out_path);
     cv->in_name = g_strdup (fe->fname->str);
+    cv->video_rate = g_strdup (video_rate);
+    cv->audio_rate = g_strdup (audio_rate);
     cv->duration = preview_video_duration;
 
     cv->dlg = dlg_create (TRUE, 0, 0, 13, MIN (COLS - 2, 76), WPOS_CENTER | WPOS_TRYUP, FALSE,
@@ -5961,6 +6123,8 @@ preview_convert_video (void)
     g_string_free (cv->errbuf, TRUE);
     g_free (cv->out_path);
     g_free (cv->in_name);
+    g_free (cv->video_rate);
+    g_free (cv->audio_rate);
     g_free (cv);
 
   cleanup:
@@ -5973,9 +6137,6 @@ preview_convert_video (void)
     if (errpipe[1] >= 0)
         close (errpipe[1]);
     g_free (path);
-    g_free (dir);
-    g_free (base);
-    g_free (out_path);
     g_free (cmd);
 }
 
@@ -6321,6 +6482,9 @@ preview_render (void)
         preview_pending_clear ();
         return;
     }
+
+    if (preview_hidden)
+        return;
 
     if (!preview_enabled)
     {
