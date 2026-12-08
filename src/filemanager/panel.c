@@ -6249,6 +6249,10 @@ preview_video_key (int key)
 /* --------------------------------------------------------------------------------------------- */
 /*** full screen preview ***********************************************************************/
 
+static void preview_video_caption (const char *fname, int width, double duration, double ts,
+                                   char *caption, size_t caption_size, int *bar_offset,
+                                   int *bar_width);
+
 static void
 preview_fullscreen_help (void)
 {
@@ -6264,6 +6268,7 @@ preview_fullscreen_help (void)
 static void
 preview_fullscreen_loop (void)
 {
+    WPanel *panel = (left_panel != NULL) ? left_panel : right_panel;
     Gpm_Event event;
 
     while (TRUE)
@@ -6281,7 +6286,32 @@ preview_fullscreen_loop (void)
 
         if (c == EV_MOUSE)
         {
-            if ((event.type & GPM_DOWN) != 0 && event.y == LINES && event.x >= 1)
+            if ((event.type & GPM_DOWN) != 0 && event.y == LINES - 2 && event.x >= 1
+                && preview_video_duration > 0.0)
+            {
+                /* progress bar row: seek to the clicked position */
+                const file_entry_t *fe = (panel != NULL) ? panel_current_entry (panel) : NULL;
+
+                if (fe != NULL)
+                {
+                    char caption[512];
+                    int bar_offset = 0;
+                    int bar_width = 0;
+
+                    preview_video_caption (fe->fname->str, COLS, preview_video_duration,
+                                           preview_video_current_ts, caption, sizeof (caption),
+                                           &bar_offset, &bar_width);
+                    if (bar_width > 1 && event.x - 1 >= bar_offset
+                        && event.x - 1 < bar_offset + bar_width)
+                    {
+                        int rel = (event.x - 1) - bar_offset;
+                        int pct = rel * 100 / (bar_width - 1);
+
+                        preview_video_seek (preview_video_duration * pct / 100.0);
+                    }
+                }
+            }
+            else if ((event.type & GPM_DOWN) != 0 && event.y == LINES && event.x >= 1)
             {
                 WButtonBar *bb = preview_fs_bar;
                 int button = -1;
@@ -6702,7 +6732,7 @@ preview_render (void)
     if (preview_fullscreen)
     {
         width = COLS;
-        height = LINES - 2;  // leave room for the info line and the menu bar
+        height = LINES - 3;  // leave room for the info line, progress bar and menu bar
         x = 0;
         y = 0;
     }
@@ -6948,28 +6978,45 @@ preview_render (void)
 
     if (preview_fullscreen)
     {
-        /* Info line, then the viewer-style menu bar on the last line. */
+        /* Info line, progress bar, then the viewer-style menu bar. */
         char infoline[512];
-        char status[1024];
+        char caption[512];
+        char rowbuf[1024];
         int len;
+        int bar_offset;
+        int bar_width;
         WRect bar_rect = { LINES - 1, 0, 1, COLS };
 
         if (preview_is_video (fe->fname->str) && terminal_supports_sixel ())
+        {
             preview_video_info_line (preview_video_duration, preview_video_current_ts,
                                      COLS, infoline, sizeof (infoline));
+            preview_video_caption (fe->fname->str, COLS, preview_video_duration,
+                                   preview_video_current_ts, caption, sizeof (caption),
+                                   &bar_offset, &bar_width);
+        }
         else
+        {
             infoline[0] = '\0';
+            caption[0] = '\0';
+        }
 
-        g_snprintf (status, sizeof (status), "%s  %s", fe->fname->str, infoline);
-        len = (int) strlen (status);
-        for (i = len; i < COLS && i < (int) sizeof (status) - 1; i++)
-            status[i] = ' ';
-        status[i] = '\0';
+        g_snprintf (rowbuf, sizeof (rowbuf), "%s  %s", fe->fname->str, infoline);
+        len = (int) strlen (rowbuf);
+        for (i = len; i < COLS && i < (int) sizeof (rowbuf) - 1; i++)
+            rowbuf[i] = ' ';
+        rowbuf[i] = '\0';
         SLtt_goto_rc (LINES - 2, 0);
-        SLtt_write_string (status);
+        SLtt_write_string (rowbuf);
+
+        len = (int) strlen (caption);
+        for (i = 0; i < COLS && i < (int) sizeof (rowbuf) - 1; i++)
+            rowbuf[i] = (i < len) ? caption[i] : '-';
+        rowbuf[i] = '\0';
+        SLtt_goto_rc (LINES - 3, 0);
+        SLtt_write_string (rowbuf);
 
         widget_set_size_rect (WIDGET (preview_fullscreen_bar ()), &bar_rect);
-        /* no owner group, so widget_draw() would skip it */
         {
             WButtonBar *bb = preview_fullscreen_bar ();
 
