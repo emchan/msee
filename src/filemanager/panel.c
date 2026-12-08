@@ -3825,7 +3825,7 @@ static double preview_fps_value = 0.0;
 #define PREVIEW_VIDEO_SPEED_STEP 0.5
 #define PREVIEW_VIDEO_SPEED_MIN 0.5
 #define PREVIEW_VIDEO_BAR_MIN 12
-#define PREVIEW_VIDEO_HINT "Space:play [ ]:5% < >:frame +/-:speed Home/End r:rename"
+#define PREVIEW_VIDEO_HINT "Space:play [ ]:5% < >:frame +/-:speed Home/End s:save r:rename"
 /* Give up on a stream that stops producing data for this long. */
 #define PREVIEW_VIDEO_STALL_US (5 * G_USEC_PER_SEC)
 
@@ -6183,6 +6183,110 @@ preview_convert_run_ffmpeg (const char *out_path, const char *video_rate,
     g_free (cmd);
 }
 
+static void
+preview_video_save_frame (void)
+{
+    char *dir;
+    const char *base;
+    char *name;
+    char *dot;
+    char out_name[1024];
+    char *out_path;
+    char *quoted_in;
+    char *quoted_out;
+    char size_arg[32];
+    char cmd[8192];
+    char *r;
+    int frame_no;
+    struct stat st;
+    gboolean saved = FALSE;
+    gboolean was_paused;
+    gboolean was_hidden;
+
+    if (preview_cached_path == NULL || preview_video_frame_buf == NULL
+        || preview_video_stream_w <= 0 || preview_video_stream_h <= 0)
+        return;
+
+    frame_no = (preview_video_frame_duration > 0.0)
+                   ? (int) (preview_video_current_ts / preview_video_frame_duration + 0.5)
+                   : 0;
+
+    dir = g_path_get_dirname (preview_cached_path);
+    base = x_basename (preview_cached_path);
+    name = g_strdup (base);
+    dot = strrchr (name, '.');
+    if (dot != NULL && dot != name)
+        *dot = '\0';
+
+    g_snprintf (out_name, sizeof (out_name), "%s-%06d.jpg", name, frame_no);
+    out_path = g_build_filename (dir, out_name, (char *) NULL);
+
+    /* preview_run_command() discards ffmpeg's exit status, so first remove
+     * any earlier save of this frame: a non-empty output file afterwards
+     * means that this run succeeded. */
+    g_unlink (out_path);
+
+    if (preview_video_frame_write (preview_video_frame_buf,
+                                   (size_t) preview_video_stream_frame_bytes))
+    {
+        if (preview_video_frame_path != NULL)
+        {
+            quoted_in = g_shell_quote (preview_video_frame_path);
+        }
+        else
+        {
+            char fd_path[64];
+
+            g_snprintf (fd_path, sizeof (fd_path), "/proc/self/fd/%d", preview_video_frame_fd);
+            quoted_in = g_shell_quote (fd_path);
+        }
+
+        quoted_out = g_shell_quote (out_path);
+        g_snprintf (size_arg, sizeof (size_arg), "%dx%d", preview_video_stream_w,
+                    preview_video_stream_h);
+        g_snprintf (cmd, sizeof (cmd),
+                    "ffmpeg -y -nostdin -loglevel error -f rawvideo -pix_fmt rgb24 -s %s -i %s "
+                    "-frames:v 1 -q:v 2 %s 2>/dev/null",
+                    size_arg, quoted_in, quoted_out);
+        g_free (quoted_in);
+        g_free (quoted_out);
+        r = preview_run_command (cmd);
+        g_free (r);
+
+        saved = (stat (out_path, &st) == 0 && st.st_size > 0);
+    }
+
+    /* Acknowledge the result in a modal dialog. Pause the video and hide
+     * the preview pane while it is up so that the idle hook, which dialogs
+     * run, does not feed or draw frames over it (as for the rename hotkey). */
+    was_paused = preview_video_paused;
+    was_hidden = preview_hidden;
+    preview_set_hidden (TRUE);
+    preview_video_paused = TRUE;
+    if (saved)
+        message (D_NORMAL, _("Save frame"), _("Frame saved to %s"), out_path);
+    else
+        message (D_ERROR, MSG_ERROR, _("Cannot save frame to %s"), out_path);
+    preview_video_paused = was_paused;
+
+    if (saved)
+    {
+        /* Reload the panels, keeping the current selection, so that the
+         * saved frame appears in the left pane right away. */
+        update_panels (UP_RELOAD, UP_KEEPSEL);
+    }
+
+    /* Unhiding forces the preview to be redrawn over the dialog; this also
+     * covers the case where the video was paused and would not redraw. */
+    preview_set_hidden (was_hidden);
+    if (!was_hidden)
+        mc_refresh ();
+
+    g_free (out_path);
+    g_free (name);
+    g_free (dir);
+}
+
 /* Handle playback hotkeys while a video preview is active. Returns TRUE when
  * the key was consumed. */
 static void preview_fullscreen_enter (void);
@@ -6262,6 +6366,10 @@ preview_video_key (int key)
         preview_convert_video ();
         return TRUE;
 
+    case 's':
+        preview_video_save_frame ();
+        return TRUE;
+
     case 'f':
         if (!preview_fullscreen)
         {
@@ -6305,6 +6413,7 @@ preview_fullscreen_help (void)
                     "Left/Right: step one frame\n"
                     "+/-: change speed\n"
                     "Home/End: start/end\n"
+                    "s: save frame\n"
                     "f/F10/Esc: exit"));
     else
         message (D_NORMAL, _ ("Fullscreen preview"), _ ("f/F10/Esc: exit"));
