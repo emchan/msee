@@ -148,10 +148,15 @@ do_view_cmd (WPanel *panel, gboolean plain_view)
         vfs_path_t *filename_vpath;
 
         filename_vpath = vfs_path_from_str (fe->fname->str);
-        /* A video that is already being previewed is shown fullscreen by the
-         * preview instead of the text viewer. */
+        /* A video or image that is already being previewed is shown fullscreen
+         * by the preview instead of the text viewer. */
         if (!(use_internal_view && preview_fullscreen_view (panel)))
+        {
+            /* Don't let the preview pane draw over the viewer. */
+            preview_set_hidden (TRUE);
             view_file (filename_vpath, plain_view, use_internal_view);
+            preview_set_hidden (FALSE);
+        }
         vfs_path_free (filename_vpath, TRUE);
     }
 
@@ -642,8 +647,11 @@ view_file_cmd (const WPanel *panel)
 
     vpath = vfs_path_from_str (filename);
     g_free (filename);
+    preview_set_hidden (TRUE);
     view_file (vpath, FALSE, use_internal_view);
+    preview_set_hidden (FALSE);
     vfs_path_free (vpath, TRUE);
+    repaint_screen ();
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -681,8 +689,11 @@ view_filtered_cmd (const WPanel *panel)
 
     if (command != NULL)
     {
+        preview_set_hidden (TRUE);
         mcview_viewer (command, NULL, 0, 0, 0);
+        preview_set_hidden (FALSE);
         g_free (command);
+        repaint_screen ();
         dialog_switch_process_pending ();
     }
 }
