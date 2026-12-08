@@ -3801,6 +3801,7 @@ static gboolean preview_animating = FALSE;
 static gboolean preview_overlay_active = FALSE;
 static gboolean preview_hidden = FALSE;  /* temporarily suppressed (e.g. modal dialogs) */
 static gboolean preview_fullscreen = FALSE;
+static WButtonBar *preview_fs_bar = NULL;  /* viewer-style menu bar in fullscreen */
 static gboolean preview_video_paused = FALSE;
 static int preview_video_step = 0;  /* frames still allowed while paused (after a seek) */
 static gint64 preview_last_frame_time = 0;
@@ -6249,6 +6250,18 @@ preview_video_key (int key)
 /*** full screen preview ***********************************************************************/
 
 static void
+preview_fullscreen_help (void)
+{
+    message (D_NORMAL, _ ("Fullscreen preview"),
+             _ ("Space: play/pause\n"
+                "[ ]: seek 5%\n"
+                "Left/Right: step one frame\n"
+                "+/-: change speed\n"
+                "Home/End: start/end\n"
+                "F10/Esc: exit"));
+}
+
+static void
 preview_fullscreen_loop (void)
 {
     Gpm_Event event;
@@ -6266,10 +6279,38 @@ preview_fullscreen_loop (void)
         event.x = -1;
         c = tty_get_event (&event, FALSE, TRUE);
 
-        if (c == EV_NONE || c == EV_MOUSE)
+        if (c == EV_MOUSE)
+        {
+            if ((event.type & GPM_DOWN) != 0 && event.y == LINES && event.x >= 1)
+            {
+                WButtonBar *bb = preview_fs_bar;
+                int button = -1;
+                int i;
+
+                if (bb != NULL)
+                    for (i = 0; i < BUTTONBAR_LABELS_NUM; i++)
+                        if (bb->labels[i].end_coord > event.x - 1)
+                        {
+                            button = i;
+                            break;
+                        }
+
+                if (button == 0)
+                    preview_fullscreen_help ();
+                else if (button == 2 || button == 9)
+                    break;
+            }
+            continue;
+        }
+        if (c == EV_NONE)
             continue;
         if (is_abort_char (c))
             break;
+        if (c == KEY_F (1))
+        {
+            preview_fullscreen_help ();
+            continue;
+        }
         preview_video_key (c);
     }
 }
@@ -6286,6 +6327,11 @@ preview_fullscreen_enter (void)
     preview_fullscreen_loop ();
 
     preview_fullscreen = FALSE;
+    if (preview_fs_bar != NULL)
+    {
+        widget_destroy (WIDGET (preview_fs_bar));
+        preview_fs_bar = NULL;
+    }
     /* The fullscreen image was written outside S-Lang's screen buffer, so its
      * cached content still looks valid; force every line to be redrawn. */
     SLsmg_touch_lines (0, (unsigned int) LINES);
@@ -6321,6 +6367,27 @@ preview_fullscreen_view (WPanel *panel)
 
     preview_fullscreen_enter ();
     return TRUE;
+}
+
+/* Viewer-style menu bar shown at the bottom in fullscreen mode. */
+static WButtonBar *
+preview_fullscreen_bar (void)
+{
+    if (preview_fs_bar == NULL)
+    {
+        preview_fs_bar = buttonbar_new ();
+        buttonbar_set_label (preview_fs_bar, 1, Q_ ("ButtonBar|Help"), NULL, NULL);
+        buttonbar_set_label (preview_fs_bar, 2, Q_ ("ButtonBar|Wrap"), NULL, NULL);
+        buttonbar_set_label (preview_fs_bar, 3, Q_ ("ButtonBar|Quit"), NULL, NULL);
+        buttonbar_set_label (preview_fs_bar, 4, Q_ ("ButtonBar|Hex"), NULL, NULL);
+        buttonbar_set_label (preview_fs_bar, 5, Q_ ("ButtonBar|Goto"), NULL, NULL);
+        buttonbar_set_label (preview_fs_bar, 7, Q_ ("ButtonBar|Search"), NULL, NULL);
+        buttonbar_set_label (preview_fs_bar, 8, Q_ ("ButtonBar|Parse"), NULL, NULL);
+        buttonbar_set_label (preview_fs_bar, 9, Q_ ("ButtonBar|Format"), NULL, NULL);
+        buttonbar_set_label (preview_fs_bar, 10, Q_ ("ButtonBar|Quit"), NULL, NULL);
+    }
+
+    return preview_fs_bar;
 }
 
 void
@@ -6635,7 +6702,7 @@ preview_render (void)
     if (preview_fullscreen)
     {
         width = COLS;
-        height = LINES - 1;
+        height = LINES - 2;  // leave room for the info line and the menu bar
         x = 0;
         y = 0;
     }
@@ -6881,10 +6948,11 @@ preview_render (void)
 
     if (preview_fullscreen)
     {
-        /* Status bar on the last line. */
+        /* Info line, then the viewer-style menu bar on the last line. */
         char infoline[512];
         char status[1024];
         int len;
+        WRect bar_rect = { LINES - 1, 0, 1, COLS };
 
         if (preview_is_video (fe->fname->str) && terminal_supports_sixel ())
             preview_video_info_line (preview_video_duration, preview_video_current_ts,
@@ -6892,13 +6960,23 @@ preview_render (void)
         else
             infoline[0] = '\0';
 
-        g_snprintf (status, sizeof (status), "%s  %s  F10/Esc: exit", fe->fname->str, infoline);
+        g_snprintf (status, sizeof (status), "%s  %s", fe->fname->str, infoline);
         len = (int) strlen (status);
         for (i = len; i < COLS && i < (int) sizeof (status) - 1; i++)
             status[i] = ' ';
         status[i] = '\0';
-        SLtt_goto_rc (LINES - 1, 0);
+        SLtt_goto_rc (LINES - 2, 0);
         SLtt_write_string (status);
+
+        widget_set_size_rect (WIDGET (preview_fullscreen_bar ()), &bar_rect);
+        /* no owner group, so widget_draw() would skip it */
+        {
+            WButtonBar *bb = preview_fullscreen_bar ();
+
+            /* no owner group, so widget_draw() would skip it */
+            WIDGET (bb)->callback (WIDGET (bb), NULL, MSG_DRAW, 0, NULL);
+        }
+        tty_refresh ();
     }
     else
     {
