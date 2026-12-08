@@ -3809,6 +3809,7 @@ static double preview_video_duration = 0.0;
 static double preview_video_current_ts = 0.0;
 static double preview_video_speed = 1.0;
 static double preview_video_frame_duration = 1.0 / 3.0;
+static double preview_video_stream_fps = 3.0;  /* requested stream rate */
 static double preview_video_bitrate = 0.0;
 static double preview_audio_bitrate = 0.0;
 static char preview_video_codec[32] = "";
@@ -4952,7 +4953,7 @@ preview_video_stream_start (const char *path, int px_w, int px_h, double start_t
                 "-vf \"setpts=%f*PTS,fps=%f,scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
                 "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black\" "
                 "-f rawvideo -pix_fmt rgb24 - 2>/dev/null",
-                start_ts, quoted, 1.0 / preview_video_speed, PREVIEW_VIDEO_FPS, px_w, px_h, px_w, px_h);
+                start_ts, quoted, 1.0 / preview_video_speed, preview_video_stream_fps, px_w, px_h, px_w, px_h);
     g_free (quoted);
 
     if (pipe (pipefd) != 0)
@@ -5452,8 +5453,43 @@ preview_video_hook (void *data)
         if (got_data)
             preview_video_last_data_time = now;
 
+        /* Fullscreen: drop stale buffered frames so the newest one is shown.
+         * Bounded so a frame is still displayed on every pass. */
+        if (preview_fullscreen)
+        {
+            int dropped = 0;
+
+            while (preview_video_frame_fill >= (size_t) preview_video_stream_frame_bytes
+                   && dropped < 8)
+            {
+                struct pollfd pfd;
+
+                pfd.fd = preview_video_read_fd;
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                if (poll (&pfd, 1, 0) <= 0)
+                    break;
+
+                /* Discard the buffered frame and pull in the next one. */
+                preview_video_frame_fill = 0;
+                preview_video_current_ts +=
+                    preview_video_speed / MAX (preview_video_stream_fps, 0.1);
+                while (preview_video_duration > 0.0
+                       && preview_video_current_ts >= preview_video_duration)
+                    preview_video_current_ts -= preview_video_duration;
+                dropped++;
+
+                if (preview_read_stream_step (preview_video_read_fd, preview_video_frame_buf,
+                                              (size_t) preview_video_stream_frame_bytes,
+                                              &preview_video_frame_fill, &stream_ended))
+                    preview_video_last_data_time = now;
+                if (stream_ended)
+                    break;
+            }
+        }
+
         if (preview_video_frame_fill >= (size_t) preview_video_stream_frame_bytes
-            && preview_last_frame_time != 0
+            && !preview_fullscreen && preview_last_frame_time != 0
             && (now - preview_last_frame_time) < (gint64) (1000000.0 / PREVIEW_VIDEO_FPS))
         {
             /* A whole frame is buffered but it is too early to display it.
@@ -5508,7 +5544,8 @@ preview_video_hook (void *data)
             /* advance the playback position by one preview frame */
             if (!preview_video_paused)
             {
-                preview_video_current_ts += preview_video_speed / PREVIEW_VIDEO_FPS;
+                preview_video_current_ts +=
+                    preview_video_speed / MAX (preview_video_stream_fps, 0.1);
                 while (preview_video_duration > 0.0
                        && preview_video_current_ts >= preview_video_duration)
                     preview_video_current_ts -= preview_video_duration;
@@ -5599,6 +5636,11 @@ preview_video_timeout_us (void)
         return 0;
 
     interval = (gint64) (1000000.0 / PREVIEW_VIDEO_FPS);
+
+    /* No pacing cap in fullscreen: show a buffered frame immediately. */
+    if (preview_fullscreen && preview_video_stream_frame_bytes > 0
+        && preview_video_frame_fill >= (size_t) preview_video_stream_frame_bytes)
+        return 1000;
 
     /* While paused nothing is displayed, so just keep a slow heartbeat. */
     if (preview_video_paused)
@@ -6352,11 +6394,20 @@ preview_fullscreen_enter (void)
     preview_hint_frames = 0;
     preview_video_paused = FALSE;
     preview_video_step = 0;
+
+    /* No artificial frame cap in fullscreen: ask for the source rate (capped)
+     * and let the pipeline run as fast as it can. */
+    if (preview_video_frame_duration > 0.0)
+        preview_video_stream_fps = MIN (1.0 / preview_video_frame_duration, 30.0);
+    if (preview_video_stream_fps < PREVIEW_VIDEO_FPS)
+        preview_video_stream_fps = PREVIEW_VIDEO_FPS;
+
     preview_render ();
 
     preview_fullscreen_loop ();
 
     preview_fullscreen = FALSE;
+    preview_video_stream_fps = PREVIEW_VIDEO_FPS;
     if (preview_fs_bar != NULL)
     {
         widget_destroy (WIDGET (preview_fs_bar));
