@@ -3800,6 +3800,7 @@ gboolean preview_enabled = TRUE;
 static gboolean preview_animating = FALSE;
 static gboolean preview_overlay_active = FALSE;
 static gboolean preview_hidden = FALSE;  /* temporarily suppressed (e.g. modal dialogs) */
+static gboolean preview_fullscreen = FALSE;
 static gboolean preview_video_paused = FALSE;
 static int preview_video_step = 0;  /* frames still allowed while paused (after a seek) */
 static gint64 preview_last_frame_time = 0;
@@ -3823,7 +3824,6 @@ static double preview_fps_value = 0.0;
 #define PREVIEW_VIDEO_SPEED_MIN 0.5
 #define PREVIEW_VIDEO_BAR_MIN 12
 #define PREVIEW_VIDEO_HINT "Space:play [ ]:5% < >:frame +/-:speed Home/End r:rename"
-#define PREVIEW_VIDEO_HINT_CONVERT " c:convert"
 /* Give up on a stream that stops producing data for this long. */
 #define PREVIEW_VIDEO_STALL_US (5 * G_USEC_PER_SEC)
 
@@ -6142,6 +6142,8 @@ preview_convert_run_ffmpeg (const char *out_path, const char *video_rate,
 
 /* Handle playback hotkeys while a video preview is active. Returns TRUE when
  * the key was consumed. */
+static void preview_fullscreen_enter (void);
+
 gboolean
 preview_video_key (int key)
 {
@@ -6193,8 +6195,12 @@ preview_video_key (int key)
 
     case 'r':
     {
-        WPanel *panel = (left_panel != NULL) ? left_panel : right_panel;
+        WPanel *panel;
 
+        if (preview_fullscreen)
+            return FALSE;
+
+        panel = (left_panel != NULL) ? left_panel : right_panel;
         if (panel != NULL)
         {
             gboolean was_paused = preview_video_paused;
@@ -6208,7 +6214,19 @@ preview_video_key (int key)
     }
 
     case 'c':
+        if (preview_fullscreen)
+            return FALSE;
         preview_convert_video ();
+        return TRUE;
+
+    case 'f':
+        if (!preview_fullscreen)
+        {
+            WPanel *panel = (left_panel != NULL) ? left_panel : right_panel;
+
+            if (panel != NULL)
+                view_cmd (panel);
+        }
         return TRUE;
 
     case KEY_END:
@@ -6225,6 +6243,84 @@ preview_video_key (int key)
     default:
         return FALSE;
     }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/*** full screen preview ***********************************************************************/
+
+static void
+preview_fullscreen_loop (void)
+{
+    Gpm_Event event;
+
+    while (TRUE)
+    {
+        int c;
+
+        if (tty_got_winch ())
+            dialog_change_screen_size ();
+
+        if (is_idle ())
+            execute_hooks (idle_hook);
+
+        event.x = -1;
+        c = tty_get_event (&event, FALSE, TRUE);
+
+        if (c == EV_NONE || c == EV_MOUSE)
+            continue;
+        if (is_abort_char (c))
+            break;
+        preview_video_key (c);
+    }
+}
+
+static void
+preview_fullscreen_enter (void)
+{
+    preview_fullscreen = TRUE;
+    preview_hint_frames = 0;
+    preview_video_paused = FALSE;
+    preview_video_step = 0;
+    preview_render ();
+
+    preview_fullscreen_loop ();
+
+    preview_fullscreen = FALSE;
+    /* The fullscreen image was written outside S-Lang's screen buffer, so its
+     * cached content still looks valid; force every line to be redrawn. */
+    SLsmg_touch_lines (0, (unsigned int) LINES);
+    repaint_screen ();
+}
+
+/* Used by the view command: show the fullscreen video preview instead of the
+ * text viewer when the file being viewed is the previewed video. */
+gboolean
+preview_fullscreen_view (WPanel *panel)
+{
+    const file_entry_t *fe;
+    vfs_path_t *vpath;
+    char *path_str;
+    gboolean match;
+
+    if (panel == NULL || !preview_enabled || !terminal_supports_sixel ())
+        return FALSE;
+
+    fe = panel_current_entry (panel);
+    if (fe == NULL || !preview_is_video (fe->fname->str))
+        return FALSE;
+
+    vpath = vfs_path_append_new (panel->cwd_vpath, fe->fname->str, (char *) NULL);
+    path_str = vfs_path_to_str_flags (vpath, 0, VPF_NONE);
+    vfs_path_free (vpath, TRUE);
+
+    match = (preview_cached_path != NULL && strcmp (preview_cached_path, path_str) == 0);
+    g_free (path_str);
+
+    if (!match)
+        return FALSE;
+
+    preview_fullscreen_enter ();
+    return TRUE;
 }
 
 void
@@ -6314,12 +6410,14 @@ preview_video_info_line (double duration, double ts, int width, char *info, size
     /* Briefly show the playback hotkeys when a video starts. */
     if (preview_hint_frames > 0)
     {
-        int hint_len = (int) strlen (PREVIEW_VIDEO_HINT);
+        const char *extra[] = { " c:convert", " f:view", NULL };
+        int i;
 
         g_snprintf (info, info_size, "%s", PREVIEW_VIDEO_HINT);
-        /* the conversion key is only listed when there is room for it */
-        if (hint_len + (int) strlen (PREVIEW_VIDEO_HINT_CONVERT) <= width)
-            g_strlcat (info, PREVIEW_VIDEO_HINT_CONVERT, info_size);
+        /* extra keys are only listed when there is room for them */
+        for (i = 0; extra[i] != NULL; i++)
+            if ((int) strlen (info) + (int) strlen (extra[i]) <= width)
+                g_strlcat (info, extra[i], info_size);
         return;
     }
 
@@ -6534,6 +6632,14 @@ preview_render (void)
         return;
     }
 
+    if (preview_fullscreen)
+    {
+        width = COLS;
+        height = LINES - 1;
+        x = 0;
+        y = 0;
+    }
+    else
     {
         int outer_w, outer_h, outer_x, outer_y;
         int i;
@@ -6592,10 +6698,11 @@ preview_render (void)
     }
 
     {
-        gboolean new_selection = (preview_cached_path == NULL || strcmp (preview_cached_path, path) != 0
-                                  || preview_cached_width != width || preview_cached_height != height);
+        gboolean same_file = (preview_cached_path != NULL && strcmp (preview_cached_path, path) == 0);
+        gboolean new_selection = (!same_file || preview_cached_width != width
+                                  || preview_cached_height != height);
 
-        if (new_selection && (preview_cached_path == NULL || strcmp (preview_cached_path, path) != 0))
+        if (new_selection && !same_file)
         {
             /* The selection moved: wait for it to settle before generating a new
              * preview, so scrolling through the list doesn't spawn a helper
@@ -6631,16 +6738,20 @@ preview_render (void)
                 if (new_selection)
                 {
                     preview_video_stream_failed = FALSE;
-                    preview_video_paused = FALSE;
-                    preview_video_step = 0;
-                    preview_video_speed = 1.0;
-                    preview_hint_frames = 8;
+                    if (!same_file)
+                    {
+                        preview_video_paused = FALSE;
+                        preview_video_step = 0;
+                        preview_video_speed = 1.0;
+                        preview_hint_frames = 8;
+                        preview_video_current_ts = 0.0;
+                    }
                     {
                         int cell_w, cell_h;
 
                         preview_cell_pixels (&cell_w, &cell_h);
-                        preview_video_stream_start (path, width * cell_w, height * cell_h, 0.0);
-                        preview_video_current_ts = 0.0;
+                        preview_video_stream_start (path, width * cell_w, height * cell_h,
+                                                    preview_video_current_ts);
                         preview_last_frame_time = 0;
                     }
                 }
@@ -6768,53 +6879,77 @@ preview_render (void)
         }
     }
 
-    // info line above the progress bar: timestamp, frame number, playback state
+    if (preview_fullscreen)
     {
+        /* Status bar on the last line. */
         char infoline[512];
-        int info_len;
+        char status[1024];
+        int len;
 
         if (preview_is_video (fe->fname->str) && terminal_supports_sixel ())
             preview_video_info_line (preview_video_duration, preview_video_current_ts,
-                                     width, infoline, sizeof (infoline));
+                                     COLS, infoline, sizeof (infoline));
         else
             infoline[0] = '\0';
-        info_len = (int) strlen (infoline);
-        for (i = info_len; i < width && i < (int) sizeof (infoline) - 1; i++)
-            infoline[i] = ' ';
-        infoline[i] = '\0';
-        SLtt_goto_rc (y + height, x);
-        SLtt_write_string (infoline);
+
+        g_snprintf (status, sizeof (status), "%s  %s  F10/Esc: exit", fe->fname->str, infoline);
+        len = (int) strlen (status);
+        for (i = len; i < COLS && i < (int) sizeof (status) - 1; i++)
+            status[i] = ' ';
+        status[i] = '\0';
+        SLtt_goto_rc (LINES - 1, 0);
+        SLtt_write_string (status);
     }
-
-    // draw the file name as a caption at the bottom of the preview pane
-    if (fe != NULL)
+    else
     {
-        char caption[512];
-        char caprow[1024];
-        int cap_len;
-        int row_len;
-
-        if (preview_is_video (fe->fname->str) && terminal_supports_sixel ())
+        // info line above the progress bar: timestamp, frame number, playback state
         {
-            int bar_offset, bar_width;
+            char infoline[512];
+            int info_len;
 
-            preview_video_caption (fe->fname->str, width, preview_video_duration,
-                                   preview_video_current_ts, caption, sizeof (caption),
-                                   &bar_offset, &bar_width);
+            if (preview_is_video (fe->fname->str) && terminal_supports_sixel ())
+                preview_video_info_line (preview_video_duration, preview_video_current_ts,
+                                         width, infoline, sizeof (infoline));
+            else
+                infoline[0] = '\0';
+            info_len = (int) strlen (infoline);
+            for (i = info_len; i < width && i < (int) sizeof (infoline) - 1; i++)
+                infoline[i] = ' ';
+            infoline[i] = '\0';
+            SLtt_goto_rc (y + height, x);
+            SLtt_write_string (infoline);
         }
-        else
-            g_snprintf (caption, sizeof (caption), "%s", fe->fname->str);
 
-        cap_len = (int) strlen (caption);
-        for (i = 0; i < width && i < (int) sizeof (caprow) - 1; i++)
-            caprow[i] = (i < cap_len) ? caption[i] : '-';
-        caprow[i] = '\0';
-        row_len = i;
-
-        if (row_len > 0)
+        // draw the file name as a caption at the bottom of the preview pane
+        if (fe != NULL)
         {
-            SLtt_goto_rc (y + height + 1, x);
-            SLtt_write_string (caprow);
+            char caption[512];
+            char caprow[1024];
+            int cap_len;
+            int row_len;
+
+            if (preview_is_video (fe->fname->str) && terminal_supports_sixel ())
+            {
+                int bar_offset, bar_width;
+
+                preview_video_caption (fe->fname->str, width, preview_video_duration,
+                                       preview_video_current_ts, caption, sizeof (caption),
+                                       &bar_offset, &bar_width);
+            }
+            else
+                g_snprintf (caption, sizeof (caption), "%s", fe->fname->str);
+
+            cap_len = (int) strlen (caption);
+            for (i = 0; i < width && i < (int) sizeof (caprow) - 1; i++)
+                caprow[i] = (i < cap_len) ? caption[i] : '-';
+            caprow[i] = '\0';
+            row_len = i;
+
+            if (row_len > 0)
+            {
+                SLtt_goto_rc (y + height + 1, x);
+                SLtt_write_string (caprow);
+            }
         }
     }
 
