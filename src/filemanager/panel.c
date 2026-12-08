@@ -6304,7 +6304,7 @@ preview_fullscreen_help (void)
                 "Left/Right: step one frame\n"
                 "+/-: change speed\n"
                 "Home/End: start/end\n"
-                "F10/Esc: exit"));
+                "f/F10/Esc: exit"));
 }
 
 static void
@@ -6376,7 +6376,7 @@ preview_fullscreen_loop (void)
         }
         if (c == EV_NONE)
             continue;
-        if (is_abort_char (c))
+        if (c == 'f' || is_abort_char (c))
             break;
         if (c == KEY_F (1))
         {
